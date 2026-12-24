@@ -224,26 +224,48 @@ export function buildAutoRegisterPageScript(): string {
     try { started = await api('/start', { method:'POST', body: JSON.stringify({}) }); }
     catch (e) { return fail('取号失败：' + (e && e.message || e)); }
     if (!started || !started.phone) return fail('飞狐未返回手机号');
-    state.orderId = started.orderId;
-    setBanner('已取号 ' + started.phone + '，正在填写并发送验证码…');
-    var input = document.getElementById('phone');
-    if (!input) input = phoneEl;
-    var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-    setter.call(input, started.phone);
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-    await sleep(800);
-    clearStatus();
-    await triggerCaptcha();
-    // 轮询页面状态，等待短信发送成功或失败
-    var sent = await waitFor(function(){
-      var txt = statusText();
-      if (/验证码已发送/.test(txt)) return 'sent';
-      if (/失败|错误|请重试|校验失败|未加载|error/i.test(txt) && txt.length > 0) return 'err:' + txt;
-      return null;
-    }, 40000, 300);
-    if (!sent || sent !== 'sent') {
-      return fail('短信发送失败：' + String(sent || '超时'));
+    var MAX_SWITCH = 5;
+    var switchCount = 0;
+    for (;;) {
+      state.orderId = started.orderId;
+      setBanner('已取号 ' + started.phone + '，正在填写并发送验证码…' + (switchCount > 0 ? '（换号重试 ' + switchCount + '）' : ''));
+      var input = document.getElementById('phone');
+      if (!input) input = phoneEl;
+      var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      setter.call(input, started.phone);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      await sleep(800);
+      clearStatus();
+      // 通知宿主（后台补号执行器）本轮需要重新真实点击「获取验证码」
+      window.__c2aAutoRegisterClickSeq = (window.__c2aAutoRegisterClickSeq || 0) + 1;
+      await triggerCaptcha();
+      // 轮询页面状态，等待短信发送成功或失败
+      var sent = await waitFor(function(){
+        var txt = statusText();
+        if (/验证码已发送/.test(txt)) return 'sent';
+        if (/失败|错误|请重试|校验失败|未加载|error/i.test(txt) && txt.length > 0) return 'err:' + txt;
+        return null;
+      }, 40000, 300);
+      if (sent === 'sent') break;
+      var errText = String(sent || '超时');
+      // 号码触发阿里云天级流控（Permits/40）：释放该号码并换新号重发验证码
+      var isDailyLimit = /BUSINESS_LIMIT_CONTROL|触发号码天级流控|天级流控|Permits\\s*[:：]?\\s*\\d+/i.test(errText);
+      if (isDailyLimit && switchCount < MAX_SWITCH) {
+        switchCount += 1;
+        setBanner('号码 ' + started.phone + ' 触发天级流控，正在释放并换号重试（' + switchCount + '/' + MAX_SWITCH + '）…', 'err');
+        var oldOrderId = state.orderId;
+        state.orderId = null;
+        if (oldOrderId) { try { await api('/release', { method:'POST', body: JSON.stringify({ orderId: oldOrderId }) }); } catch (e) {} }
+        await sleep(500);
+        var next;
+        try { next = await api('/start', { method:'POST', body: JSON.stringify({}) }); }
+        catch (e) { return fail('天级流控换号失败：' + (e && e.message || e)); }
+        if (!next || !next.phone) return fail('天级流控换号失败：飞狐未返回手机号');
+        started = next;
+        continue;
+      }
+      return fail('短信发送失败：' + errText);
     }
     setBanner('验证码已发送，正在轮询飞狐短信…');
     // 轮询飞狐短信（间隔由后端节流到 >=10s）

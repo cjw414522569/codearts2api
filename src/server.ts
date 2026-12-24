@@ -30,6 +30,7 @@ import {
   isHttp502Error,
 } from "./modules/auto-disable/auto-disable-502.service.ts"
 import { createCreditsCacheService } from "./modules/credits-cache/credits-cache.service.ts"
+import { createRaccoonRetestService } from "./modules/raccoon-proxy/raccoon-retest.service.ts"
 import { createRaccoonProxyController } from "./modules/raccoon-proxy/raccoon-proxy.controller.ts"
 import { createRaccoonAutoRegisterController } from "./modules/raccoon-auto-register/raccoon-auto-register.controller.ts"
 import { createRaccoonAutoRegisterService } from "./modules/raccoon-auto-register/raccoon-auto-register.service.ts"
@@ -116,14 +117,21 @@ export async function createHttpServer(host, options: any = {}) {
         onRaccoonAccountDisabled?.()
       },
     })
+  const raccoonAccounts = host.raccoonAccounts
+  const accountPool = host.ctx?.get?.("accountPool")
   const creditsCache = createCreditsCacheService({
     home: host.home,
     logger,
     onHttp502Account: ({ provider, accountId, error }) =>
-      autoDisable502.disableAccountOn502({ provider, accountId, reason: `积分查询返回 502：${error}` }),
-    onAccountSuccess: ({ accountId }) => autoDisable502.resetAccountCounter(accountId),
+      provider === "raccoon" && raccoonAccounts
+        ? undefined
+        : autoDisable502.disableAccountOn502({ provider, accountId, reason: `积分查询返回 502：${error}` }),
+    onAccountSuccess: ({ provider, accountId }) => {
+      if (provider !== "raccoon" || !raccoonAccounts) autoDisable502.resetAccountCounter(accountId)
+    },
   })
   await creditsCache.load()
+  const unsubscribe = raccoonAccounts?.onRemoved((id: string) => creditsCache.invalidateProvider("raccoon", id))
   const adminAuthEnabled = options.adminAuth !== false
 
   /** 管理密钥（读到就不变；null 表示鉴权已关闭）。 */
@@ -169,101 +177,11 @@ export async function createHttpServer(host, options: any = {}) {
     return parsed.result.value
   }
 
+  const raccoonRetest = createRaccoonRetestService(raccoonProxyPool, raccoonAccounts, rawAdminRpc, logger)
   const raccoonProxyAdmin = createRaccoonProxyController({
     service: raccoonProxyPool,
-    cancelLogin: async (accountId) => {
-      const normalizedId = accountId.trim()
-      if (!normalizedId) return { accountId: normalizedId, deleted: false, reason: "账号 id 不能为空" }
-
-      // 只从 Raccoon 列表中寻找目标，避免这个宿主层清理接口被拿来删除其它渠道账号。
-      const listed: any = await rawAdminRpc("account.list", { provider: "raccoon" }, "raccoon-login-cancel")
-      const account = Array.isArray(listed?.accounts)
-        ? listed.accounts.find((entry: any) => entry?.id === normalizedId && entry?.provider === "raccoon")
-        : undefined
-      if (!account) {
-        return { accountId: normalizedId, deleted: false, reason: "账号不存在或不是 Raccoon 账号" }
-      }
-
-      // 删除会连带清除 credentialRef。只有明确确认凭据不存在或为空，才允许删除。
-      // 读取异常按保守策略保留账号，避免把已登录账号误删。
-      const resolveCredential = createCredentialResolver(host.ctx)
-      if (!resolveCredential || typeof account.credentialRef !== "string" || !account.credentialRef.trim()) {
-        return { accountId: normalizedId, deleted: false, reason: "无法确认账号凭据状态，已保留账号" }
-      }
-      let rawCredential: string | undefined
-      try {
-        rawCredential = await resolveCredential(account.credentialRef)
-      } catch {
-        return { accountId: normalizedId, deleted: false, reason: "读取账号凭据失败，已保留账号" }
-      }
-      if (typeof rawCredential === "string" && rawCredential.trim() !== "") {
-        return { accountId: normalizedId, deleted: false, reason: "账号凭据已存在，已保留账号" }
-      }
-
-      // 登录落库与窗口关闭可能同时发生，再读一次缩小竞态窗口。
-      try {
-        const latestCredential = await resolveCredential(account.credentialRef)
-        if (typeof latestCredential === "string" && latestCredential.trim() !== "") {
-          return { accountId: normalizedId, deleted: false, reason: "账号凭据已存在，已保留账号" }
-        }
-      } catch {
-        return { accountId: normalizedId, deleted: false, reason: "读取账号凭据失败，已保留账号" }
-      }
-
-      await rawAdminRpc("account.delete", { accountId: normalizedId }, "raccoon-login-cancel")
-      creditsCache.invalidateProvider("raccoon", normalizedId)
-      return { accountId: normalizedId, deleted: true }
-    },
-    retestAccountOnProxy: async (accountId, proxyId) => {
-      const test = async () => rawAdminRpc("account.test", { accountId, provider: "raccoon" }, "raccoon-proxy-retest")
-      let direct: any
-      try {
-        direct = await raccoonProxyPool.runDirect(test)
-      } catch (error) {
-        direct = { ok: false, message: error instanceof Error ? error.message : String(error) }
-      }
-      if (direct?.ok !== true) {
-        return {
-          accountId,
-          proxyId,
-          direct: {
-            ok: false,
-            ...(typeof direct?.modelId === "string" ? { modelId: direct.modelId } : {}),
-            message: typeof direct?.message === "string" ? direct.message : "账号直连测试未通过",
-          },
-          proxyDisabled: false,
-          status: await raccoonProxyPool.getStatusAsync(),
-        }
-      }
-
-      let proxied: any
-      try {
-        proxied = await raccoonProxyPool.runWithProxy(proxyId, accountId, test)
-      } catch (error) {
-        proxied = { ok: false, message: error instanceof Error ? error.message : String(error) }
-      }
-      let proxyDisabled = false
-      if (proxied?.ok !== true) {
-        await raccoonProxyPool.updateProxy(proxyId, { enabled: false })
-        proxyDisabled = true
-      }
-      return {
-        accountId,
-        proxyId,
-        direct: {
-          ok: true,
-          ...(typeof direct?.modelId === "string" ? { modelId: direct.modelId } : {}),
-          ...(typeof direct?.message === "string" ? { message: direct.message } : {}),
-        },
-        proxied: {
-          ok: proxied?.ok === true,
-          ...(typeof proxied?.modelId === "string" ? { modelId: proxied.modelId } : {}),
-          ...(typeof proxied?.message === "string" ? { message: proxied.message } : {}),
-        },
-        proxyDisabled,
-        status: await raccoonProxyPool.getStatusAsync(),
-      }
-    },
+    cancelLogin: raccoonAccounts?.cancelLogin,
+    retest: raccoonRetest,
   })
   const adminRpc = async (method, payload, tag) => {
     if (method === "credits.balances") {
@@ -280,16 +198,17 @@ export async function createHttpServer(host, options: any = {}) {
     home: host.home,
     logger,
     callbacks: {
-      createAccount: async () => {
-        const value: any = await rawAdminRpc("account.create", { provider: "raccoon" }, "raccoon-replenish")
+      createAccount: async (proxyId) => {
+        const value: any = await raccoonProxyPool.runWithProxy(proxyId, undefined, () =>
+          raccoonAccounts.runCreate(() => rawAdminRpc("account.create", { provider: "raccoon" }, "raccoon-replenish")),
+        )
         if (!value || typeof value.accountId !== "string" || typeof value.loginUrl !== "string") {
           throw new Error("上游未返回有效的 Raccoon 登录会话")
         }
         return { accountId: value.accountId, loginUrl: value.loginUrl }
       },
       deleteAccount: async (accountId) => {
-        await rawAdminRpc("account.delete", { accountId }, "raccoon-replenish")
-        creditsCache.invalidateProvider("raccoon", accountId)
+        await raccoonAccounts.cancelLogin(accountId)
       },
       countEnabledAccounts: async () => {
         const listed: any = await rawAdminRpc("account.list", { provider: "raccoon" }, "raccoon-replenish")
@@ -305,7 +224,6 @@ export async function createHttpServer(host, options: any = {}) {
         const enabled = status.proxies.filter((p: any) => p.enabled)
         return enabled.length > 0 ? enabled[0].id : null
       },
-      setForcedProxy: (proxyId) => raccoonProxyPool.setForcedProxy(proxyId),
       localOrigin: () => `http://127.0.0.1:${resolvePort()}`,
       adminSessionCookie: async () => {
         if (!adminKeyEnabled() || typeof adminKey !== "string") return null
@@ -501,39 +419,65 @@ export async function createHttpServer(host, options: any = {}) {
         return
       }
 
-      const rpcMethodForBypass =
-        parsedRpc?.method === JET_HUB_ENDPOINT && typeof parsedRpc?.payload?.method === "string"
-          ? parsedRpc.payload.method
-          : ""
-      const outcome =
-        rpcMethodForBypass === "credits.claimAll" || rpcMethodForBypass === "onboarding.claim"
-          ? await raccoonProxyPool.runWithBalanceBypass(() => host.handleRpc(JET_HUB_PATH, webRequest))
-          : await host.handleRpc(JET_HUB_PATH, webRequest)
+      const rpcMethod = parsedRpc?.method === JET_HUB_ENDPOINT ? parsedRpc?.payload?.method : undefined
+      const rpcPayload = parsedRpc?.payload?.payload ?? {}
+      const accountId = typeof rpcPayload.accountId === "string" ? rpcPayload.accountId : undefined
+      const account = accountId ? accountPool?.findAccount(accountId) : undefined
+      const provider = account?.provider
+      const runUpstream = () => host.handleRpc(JET_HUB_PATH, webRequest)
+      const dispatch = async () => {
+        if (rpcMethod === "account.create" && rpcPayload.provider === "raccoon" && raccoonAccounts)
+          return raccoonAccounts.runCreate(runUpstream)
+        if (rpcMethod === "credits.claimAll" || rpcMethod === "onboarding.claim")
+          return raccoonProxyPool.runWithBalanceBypass(runUpstream)
+        if (
+          provider === "raccoon" &&
+          (rpcMethod === "account.test" || rpcMethod === "account.retest" || rpcMethod === "account.refresh")
+        ) {
+          if (rpcMethod === "account.refresh" || !account.enabled || !raccoonAccounts)
+            return raccoonProxyPool.runForAccount(accountId, runUpstream)
+          try {
+            const { result } = await raccoonAccounts.runTest(accountId, (trace) =>
+              raccoonProxyPool.runForAccount(accountId, () => host.handleRpc(JET_HUB_PATH, webRequest.clone()), trace),
+            )
+            return result
+          } catch (err) {
+            const message = err instanceof Error ? err.message : "账号测试失败"
+            return Response.json({
+              type: "server-response",
+              rpcId: parsedRpc.rpcId,
+              result: { ok: false, error: { message } },
+            })
+          }
+        }
+        return runUpstream()
+      }
+      const outcome = await dispatch()
       if (outcome === undefined) {
         sendAdminJson(res, 404, { error: "Jet Hub 端点未注册" })
         return
       }
 
-      if (parsedRpc?.method === JET_HUB_ENDPOINT && typeof parsedRpc?.payload?.method === "string") {
-        const rpcMethod = parsedRpc.payload.method
-        const rpcPayload = parsedRpc.payload.payload ?? {}
-        if (CREDITS_INVALIDATING_METHODS.has(rpcMethod)) {
-          const provider = typeof rpcPayload.provider === "string" ? rpcPayload.provider : undefined
+      if (typeof rpcMethod === "string") {
+        if (rpcMethod === "backup.import" && raccoonAccounts && (await outcome.clone().json())?.result?.ok) {
+          await raccoonAccounts.reconcile()
+          creditsCache.invalidateProvider()
+        } else if (CREDITS_INVALIDATING_METHODS.has(rpcMethod)) {
           const deletedId =
             rpcMethod === "account.delete" && typeof rpcPayload.accountId === "string"
               ? rpcPayload.accountId
               : undefined
-          creditsCache.invalidateProvider(provider, deletedId)
-        } else if (rpcMethod === "account.test" && typeof rpcPayload.accountId === "string") {
+          if (!(deletedId && provider === "raccoon" && raccoonAccounts))
+            creditsCache.invalidateProvider(provider ?? rpcPayload.provider, deletedId)
+        } else if (rpcMethod === "account.test" && accountId && !(raccoonAccounts && provider === "raccoon")) {
           try {
             const testJson: any = await outcome.clone().json()
             const val = testJson?.result?.value
             const msg = val?.ok === false ? val?.message : testJson?.result?.error?.message
             if (isHttp502Error(msg)) {
-              const provider = typeof rpcPayload.provider === "string" ? rpcPayload.provider : undefined
               await autoDisable502.disableAccountOn502({
                 accountId: rpcPayload.accountId,
-                provider,
+                provider: provider ?? rpcPayload.provider,
                 reason: `账号测试返回 502：${msg}`,
               })
             } else if (val?.ok === true) {
@@ -565,5 +509,14 @@ export async function createHttpServer(host, options: any = {}) {
   // 统一错误处理
   app.use(createErrorHandler(logger))
 
-  return createServer(app)
+  const server = createServer(app)
+  server.once("listening", raccoonProxyPool.resin.start)
+  if (raccoonAccounts) server.once("listening", raccoonRetest.start)
+  server.once("close", () => {
+    raccoonProxyPool.resin.stop()
+    raccoonRetest.stop()
+    unsubscribe?.()
+    raccoonReplenish.stop()
+  })
+  return server
 }

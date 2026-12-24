@@ -7,8 +7,7 @@
  *    浏览器与服务端走同一代理 ✓）。因此补号流程里：
  *    - 为选定代理起一个本地 HTTP CONNECT 桥接（把带认证的 SOCKS5/HTTP 代理转成
  *      无认证本地 HTTP 代理，chromium `--proxy-server` 才能使用）；
- *    - 调用 `proxyPool.setForcedProxy(proxyId)` 让服务端发往 `xiaohuanxiong.com` 的请求
- *      在补号期间也走同一个代理；
+ *    - 代理选择仅作用于当前登录会话。
  * 2. 登录页使用上游本地服务器（`/relay/<loginPort>/raccoon/login`），由注入脚本完成
  *    取号 → 填手机号 → 触发阿里云验证码 → 发短信 → 轮询飞狐验证码 → 填码登录；
  * 3. 补号后台运行（不弹窗）：headful chromium 跑在 Xvfb 虚拟屏（headless 模式阿里云
@@ -34,7 +33,7 @@ export interface ReplenishProxyInfo {
 
 export interface ReplenishCallbacks {
   /** 创建一个 Raccoon 登录会话（等价上游 account.create），返回 loginUrl 与 accountId。 */
-  createAccount: () => Promise<{ accountId: string; loginUrl: string }>
+  createAccount: (proxyId: string) => Promise<{ accountId: string; loginUrl: string }>
   /** 删除未完成登录的占位账号。 */
   deleteAccount: (accountId: string) => Promise<void>
   /** 当前 Raccoon 启用账号数（用于自动补号阈值判断）。 */
@@ -43,8 +42,6 @@ export interface ReplenishCallbacks {
   listProxies: () => Promise<ReplenishProxyInfo[]>
   /** 返回本次补号应使用的代理 ID（null 表示找不到可用代理）。 */
   pickProxy: () => Promise<string | null>
-  /** 让服务端发往 xiaohuanxiong.com 的请求临时强制走该代理；null 清除。 */
-  setForcedProxy: (proxyId: string | null) => void
   /** 返回浏览器访问本站的 origin（如 http://127.0.0.1:6000）。 */
   localOrigin: () => string
   /** 管理端会话 Cookie 名与值（用于在浏览器里通过 relay 页面的管理员鉴权）。 */
@@ -410,7 +407,7 @@ export const defaultReplenishExecutor: ReplenishExecutor = async (ctx) => {
     const deadline = Date.now() + REPLENISH_TIMEOUT_MS
     let lastPhase = ""
     let outcome: "ok" | "failed" | null = null
-    let clicked = false
+    let lastClickSeq = 0
     while (Date.now() < deadline) {
       if (ctx.signal.aborted) throw new Error("补号已取消")
       const state = (await session
@@ -424,6 +421,7 @@ export const defaultReplenishExecutor: ReplenishExecutor = async (ctx) => {
             banner: banner ? (banner.textContent || '') : '',
             sms: sms ? (sms.textContent || '') : '',
             href: location.href,
+            clickSeq: window.__c2aAutoRegisterClickSeq || 0,
             btn: rect ? { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, disabled: !!btn.disabled } : null
           });
         })()`,
@@ -449,9 +447,16 @@ export const defaultReplenishExecutor: ReplenishExecutor = async (ctx) => {
           outcome = "failed"
           break
         }
-        // 手机号填好后，用 CDP 发送真实鼠标点击「获取验证码」触发阿里云验证码
-        if (!clicked && /正在填写并发送验证码/.test(text) && parsed?.btn && parsed.btn.disabled === false) {
-          clicked = true
+        // 手机号填好后，用 CDP 发送真实鼠标点击「获取验证码」触发阿里云验证码；
+        // 每次脚本开始新一轮发码都会递增 clickSeq（天级流控换号重试时需重新点击）。
+        const clickSeq = Number(parsed?.clickSeq || 0)
+        if (
+          clickSeq > lastClickSeq &&
+          /正在填写并发送验证码/.test(text) &&
+          parsed?.btn &&
+          parsed.btn.disabled === false
+        ) {
+          lastClickSeq = clickSeq
           await sleepDefault(600)
           await session.send("Input.dispatchMouseEvent", {
             type: "mouseMoved",
@@ -600,9 +605,8 @@ export function createRaccoonReplenishService(options: RaccoonReplenishServiceOp
 
     let created: { accountId: string; loginUrl: string } | null = null
     currentAbort = new AbortController()
-    callbacks.setForcedProxy(proxy.id)
     try {
-      created = await callbacks.createAccount()
+      created = await callbacks.createAccount(proxy.id)
       setPhase("已创建占位账号，正在打开登录页…", "running")
       const result = await executor({
         loginUrl: created.loginUrl,
@@ -624,7 +628,6 @@ export function createRaccoonReplenishService(options: RaccoonReplenishServiceOp
       if (created) await callbacks.deleteAccount(created.accountId).catch(() => undefined)
       return { ok: false, error: errorMessage(error) }
     } finally {
-      callbacks.setForcedProxy(null)
       currentAbort = null
     }
   }

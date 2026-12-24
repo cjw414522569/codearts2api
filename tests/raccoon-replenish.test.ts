@@ -15,17 +15,18 @@ function makeCallbacks(overrides: Partial<ReplenishCallbacks> = {}): {
   state: {
     created: Array<{ accountId: string; loginUrl: string }>
     deleted: string[]
-    forced: Array<string | null>
+    sessionProxies: string[]
   }
 } {
   const state = {
     created: [] as Array<{ accountId: string; loginUrl: string }>,
     deleted: [] as string[],
-    forced: [] as Array<string | null>,
+    sessionProxies: [] as string[],
   }
   let seq = 0
   const callbacks: ReplenishCallbacks = {
-    createAccount: async () => {
+    createAccount: async (proxyId) => {
+      state.sessionProxies.push(proxyId)
       seq += 1
       const entry = { accountId: `raccoon-test-${seq}`, loginUrl: `http://127.0.0.1:${40000 + seq}/raccoon/login` }
       state.created.push(entry)
@@ -40,9 +41,6 @@ function makeCallbacks(overrides: Partial<ReplenishCallbacks> = {}): {
       { id: "p2", url: "socks5://u:p@10.0.0.2:1080", enabled: false },
     ],
     pickProxy: async () => "p1",
-    setForcedProxy: (proxyId) => {
-      state.forced.push(proxyId)
-    },
     localOrigin: () => "http://127.0.0.1:6000",
     adminSessionCookie: async () => ({ name: "c2a_admin", value: "token" }),
     isAutoRegisterReady: () => true,
@@ -51,7 +49,7 @@ function makeCallbacks(overrides: Partial<ReplenishCallbacks> = {}): {
   return { callbacks, state }
 }
 
-test("后台补号：成功后强制代理复位且不删除账号", async (t) => {
+test("后台补号：登录会话使用指定代理，成功后保留账号", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "c2a-replenish-ok-"))
   t.onTestFinished(() => rmSync(home, { recursive: true, force: true }))
   const { callbacks, state } = makeCallbacks()
@@ -68,13 +66,12 @@ test("后台补号：成功后强制代理复位且不删除账号", async (t) =
   assert.equal(result.accountId, "raccoon-test-1")
   assert.equal(state.created.length, 1)
   assert.equal(state.deleted.length, 0)
-  assert.equal(state.forced[0], "p1")
-  assert.equal(state.forced[state.forced.length - 1], null, "结束后必须清除强制代理")
+  assert.deepEqual(state.sessionProxies, ["p1"])
   assert.equal(calls[0].proxyId, "p1")
   assert.equal(calls[0].proxyUrl, "socks5://u:p@10.0.0.1:1080")
 })
 
-test("后台补号：失败会删除占位账号并清除强制代理", async (t) => {
+test("后台补号：失败会删除占位账号", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "c2a-replenish-fail-"))
   t.onTestFinished(() => rmSync(home, { recursive: true, force: true }))
   const { callbacks, state } = makeCallbacks()
@@ -85,7 +82,7 @@ test("后台补号：失败会删除占位账号并清除强制代理", async (t
   assert.equal(result.ok, false)
   assert.match(result.error ?? "", /图形验证码/)
   assert.deepEqual(state.deleted, ["raccoon-test-1"])
-  assert.equal(state.forced[state.forced.length - 1], null)
+  assert.deepEqual(state.sessionProxies, ["p1"])
 })
 
 test("后台补号：trigger 串行执行、重试次数与状态上报", async (t) => {

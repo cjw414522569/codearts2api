@@ -4,15 +4,7 @@ import express from "express"
 import { AppError } from "../../core/errors.ts"
 import { sendJson } from "../../http/respond.ts"
 import type { RaccoonProxyPoolService } from "./raccoon-proxy.service.ts"
-
-export interface RaccoonAccountRetestResult {
-  accountId: string
-  proxyId: string
-  direct: { ok: boolean; modelId?: string; message?: string }
-  proxied?: { ok: boolean; modelId?: string; message?: string }
-  proxyDisabled: boolean
-  status: ReturnType<RaccoonProxyPoolService["getStatus"]>
-}
+import type { createRaccoonRetestService } from "./raccoon-retest.service.ts"
 
 export interface RaccoonLoginCancelResult {
   accountId: string
@@ -26,11 +18,11 @@ function badRequest(message: string): never {
 
 export function createRaccoonProxyController({
   service,
-  retestAccountOnProxy,
+  retest,
   cancelLogin,
 }: {
   service: RaccoonProxyPoolService
-  retestAccountOnProxy?: (accountId: string, proxyId: string) => Promise<RaccoonAccountRetestResult>
+  retest: ReturnType<typeof createRaccoonRetestService>
   cancelLogin?: (accountId: string) => Promise<RaccoonLoginCancelResult>
 }) {
   const router = express.Router()
@@ -39,6 +31,26 @@ export function createRaccoonProxyController({
   /** 获取代理池完整配置、账号绑定与健康状态。 */
   router.get("/", async (_req, res) => {
     sendJson(res, 200, await service.getStatusAsync())
+  })
+
+  router.put("/resin", async (req, res) => {
+    try {
+      if (!req.body || typeof req.body !== "object" || typeof req.body.enabled !== "boolean")
+        badRequest("请设置 Resin 同步开关")
+      await service.resin.configure(req.body)
+      sendJson(res, 200, await service.getStatusAsync())
+    } catch (err) {
+      badRequest(err instanceof Error ? err.message : "无法配置 Resin")
+    }
+  })
+
+  router.post("/resin/sync", async (_req, res) => {
+    try {
+      await service.resin.sync()
+      sendJson(res, 200, await service.getStatusAsync())
+    } catch (err) {
+      badRequest(err instanceof Error ? err.message : "无法同步 Resin")
+    }
   })
 
   /** 更新代理池全局设置（开关 / 策略 / IP 不可用自动均衡 / 回退直连 / 冷却时长）。 */
@@ -51,6 +63,8 @@ export function createRaccoonProxyController({
         ...(typeof body.fallbackDirect === "boolean" ? { fallbackDirect: body.fallbackDirect } : {}),
         ...(typeof body.rebalanceOnFailure === "boolean" ? { rebalanceOnFailure: body.rebalanceOnFailure } : {}),
         ...(body.cooldownMs !== undefined ? { cooldownMs: body.cooldownMs } : {}),
+        ...(typeof body.autoRecoveryEnabled === "boolean" ? { autoRecoveryEnabled: body.autoRecoveryEnabled } : {}),
+        ...(typeof body.recoveryIntervalMs === "number" ? { recoveryIntervalMs: body.recoveryIntervalMs } : {}),
       })
       sendJson(res, 200, status)
     } catch (err: any) {
@@ -96,8 +110,8 @@ export function createRaccoonProxyController({
 
   /** 批量测试所有已启用代理。 */
   router.post("/proxies/test-all", async (_req, res) => {
-    const results = await service.testAllProxies()
-    sendJson(res, 200, { results, status: service.getStatus() })
+    const results = await retest.testAllProxies()
+    sendJson(res, 200, { results, status: await service.getStatusAsync() })
   })
 
   /** 取消 Raccoon 登录并清理没有凭据的占位账号。 */
@@ -143,11 +157,11 @@ export function createRaccoonProxyController({
     }
   })
 
-  /** 测试单个代理连通性。 */
+  /** 测试单个代理连通性与账号可用性。 */
   router.post("/proxies/:id/test", async (req, res) => {
     try {
-      const result = await service.testProxy(req.params.id)
-      sendJson(res, 200, { result, status: service.getStatus() })
+      const result = await retest.testProxy(req.params.id)
+      sendJson(res, 200, { result, status: await service.getStatusAsync() })
     } catch (err: any) {
       badRequest(err?.message ?? String(err))
     }
@@ -155,9 +169,8 @@ export function createRaccoonProxyController({
 
   /** 先直连重测账号，再强制通过指定代理重测。 */
   router.post("/proxies/:proxyId/accounts/:accountId/retest", async (req, res) => {
-    if (!retestAccountOnProxy) badRequest("账号重测功能未装配")
     try {
-      const result = await retestAccountOnProxy(req.params.accountId, req.params.proxyId)
+      const result = await retest.retestAccountOnProxy(req.params.accountId, req.params.proxyId)
       sendJson(res, 200, result)
     } catch (err: any) {
       badRequest(err?.message ?? String(err))

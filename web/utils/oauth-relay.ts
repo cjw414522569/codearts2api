@@ -55,11 +55,10 @@ export function isReplayableUrl(raw: string, origin?: string): boolean {
   return loopbackFromRelay(text, origin) !== text
 }
 
-/** 监视 Raccoon 登录弹窗。窗口关闭后延迟清理占位账号，给成功落库留出时间。 */
+/** 监视 Raccoon 登录弹窗。窗口关闭后由服务端判断能否取消登录。 */
 function watchRaccoonLoginWindow(loginWindow: Window | null, accountId: string): void {
   if (!loginWindow) return
   const startedAt = Date.now()
-  let timer: ReturnType<typeof setTimeout> | undefined
   let sawOpen = false
   const check = () => {
     let closed = false
@@ -75,20 +74,17 @@ function watchRaccoonLoginWindow(loginWindow: Window | null, accountId: string):
       return
     }
     if (closed) {
-      if (timer !== undefined) clearTimeout(timer)
-      timer = setTimeout(() => {
-        void cancelRaccoonLogin(accountId)
-          .then((result) => {
-            if (result.deleted && result.accountId === accountId) finishCancelledRaccoonLogin(accountId)
-          })
-          .catch(() => undefined)
-      }, 2000)
+      void cancelRaccoonLogin(accountId)
+        .then((result) => {
+          if (result.deleted && result.accountId === accountId) finishCancelledRaccoonLogin(accountId)
+        })
+        .catch(() => undefined)
       return
     }
     sawOpen = true
     // 上游登录轮询最长 5 分钟。超过这个时间交给上游自己的超时处理，避免宿主留下定时器。
     if (Date.now() - startedAt >= 6 * 60 * 1000) return
-    timer = setTimeout(check, 250)
+    setTimeout(check, 250)
   }
   check()
 }

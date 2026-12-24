@@ -263,3 +263,43 @@ test("Raccoon 余额节流：结构不完整的 200 响应不缓存为成功", a
   assert.equal(hits, 2)
   assert.equal((await recovered.json()).data.available_points, 123)
 })
+
+test("删号后在途积分和余额请求不能回填旧数据或拦截新查询", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "c2a-stale-credits-"))
+  t.onTestFinished(() => rmSync(home, { recursive: true, force: true }))
+  const cache = createCreditsCacheService({ home })
+  const request = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const query = { provider: "raccoon" }
+  const pending = cache.query(query, async () => {
+    request.resolve()
+    await release.promise
+    return { accounts: [{ accountId: "gone", balance: sampleBalance(82) }] }
+  })
+  await request.promise
+  cache.invalidateProvider("raccoon", "gone")
+  const fresh = await cache.query(query, async () => ({
+    accounts: [{ accountId: "current", balance: sampleBalance(100) }],
+  }))
+  assert.equal(fresh.accounts[0].accountId, "current")
+  release.resolve()
+  await pending
+  const cached = await cache.query(query, async () => assert.fail("应当命中新缓存"))
+  assert.deepEqual(
+    cached.accounts.map((a) => a.accountId),
+    ["current"],
+  )
+
+  const throttle = createRaccoonBalanceThrottle()
+  const url = "https://xiaohuanxiong.com/api/web/points/v1/balance"
+  const init = { headers: { authorization: "Bearer shared" } }
+  const slow = Promise.withResolvers<Response>()
+  const old = throttle.handle(url, init, () => slow.promise)
+  throttle.clear()
+  const balance = (points: number) => Response.json({ code: 0, data: { available_points: points } })
+  await throttle.handle(url, init, async () => balance(100))
+  slow.resolve(balance(82))
+  await old
+  const response = await throttle.handle(url, init, async () => assert.fail("应当命中新余额"))
+  assert.equal((await response.json()).data.available_points, 100)
+})

@@ -19,10 +19,13 @@ import {
   updateRaccoonProxy,
   updateRaccoonProxySettings,
   type AccountAssignmentMode,
+  type AccountTest,
+  type ProxyTestResult,
   type ProxyStrategy,
   type RaccoonProxyPoolStatus,
 } from "../../api/raccoon-proxy"
 import styles from "./RaccoonProxyPool.module.less"
+import { ResinPanel } from "./ResinPanel"
 
 function selectedProviderId(): string {
   const button = document.querySelector<HTMLButtonElement>(
@@ -52,6 +55,22 @@ function modeBadge(mode: AccountAssignmentMode): { text: string; tone: "ok" | "w
   }
 }
 
+function accountTestText(result: AccountTest, name?: string) {
+  const label = [name || result.nickname || result.accountId, result.direct.modelId].filter(Boolean).join(" · ")
+  if (!result.direct.ok) return `${label} 直连测试未通过，未停用代理（${result.direct.message || "账号不可用"}）`
+  if (result.proxied?.ok) return `${label} 直连和指定代理测试均通过`
+  const reason = result.proxied?.message || "代理下账号不可用"
+  const action = result.proxyDisabled ? "代理已自动停用" : "未停用代理"
+  const check = result.confirmation && !result.confirmation.ok ? "，直连复核也失败" : ""
+  return `${label} 直连可用，但指定代理测试失败${check}，${action}（${reason}）`
+}
+
+function proxyTestText(result: ProxyTestResult) {
+  if (!result.connected) return `连通测试失败（${result.error || "未知错误"}）`
+  const link = `代理连通（HTTP ${result.status}，${result.latencyMs}ms）`
+  return `${link} · ${result.accountTest ? accountTestText(result.accountTest) : "暂无可验证的账号"}`
+}
+
 export function RaccoonProxyPool() {
   const [buttonHost, setButtonHost] = useState<HTMLSpanElement | null>(null)
   const [open, setOpen] = useState(false)
@@ -61,6 +80,8 @@ export function RaccoonProxyPool() {
   const [testingId, setTestingId] = useState<string | null>(null)
   const [testingAll, setTestingAll] = useState(false)
   const [retestingKey, setRetestingKey] = useState<string | null>(null)
+  const [testResults, setTestResults] = useState<Record<string, string>>({})
+  const testing = testingAll || testingId !== null || retestingKey !== null
   const [mode, setMode] = useState<"single" | "batch">("single")
   const [newUrl, setNewUrl] = useState("")
   const [newName, setNewName] = useState("")
@@ -141,6 +162,42 @@ export function RaccoonProxyPool() {
     if (open) void refresh()
   }, [open, refresh])
 
+  // 面板打开时跟进后台恢复与 Resin 同步。切换设置或开始手动测试时撤销旧请求。
+  useEffect(() => {
+    if (
+      !open ||
+      loading ||
+      busy ||
+      testing ||
+      !status ||
+      (!status.resin?.enabled && !status.proxies.some((p) => p.recovery?.nextCheckAt != null))
+    )
+      return
+    const controller = new AbortController()
+    const timer = setInterval(() => {
+      if (document.hidden) return
+      void getRaccoonProxyPool(controller.signal)
+        .then((next) => {
+          if (controller.signal.aborted) return
+          setStatus(next)
+          const restored = next.proxies.filter(
+            (p) => p.enabled && status.proxies.some((prev) => prev.id === p.id && prev.recovery),
+          )
+          if (restored.length) {
+            setTestResults((prev) =>
+              Object.fromEntries(Object.entries(prev).filter(([id]) => !restored.some((p) => p.id === id))),
+            )
+            setNotice({ tone: "ok", text: `${restored.length} 个故障代理已恢复并重新参与分配` })
+          }
+        })
+        .catch(() => {})
+    }, 10_000)
+    return () => {
+      clearInterval(timer)
+      controller.abort()
+    }
+  }, [open, loading, busy, testing, status])
+
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
@@ -156,6 +213,8 @@ export function RaccoonProxyPool() {
     fallbackDirect?: boolean
     rebalanceOnFailure?: boolean
     cooldownMs?: number
+    autoRecoveryEnabled?: boolean
+    recoveryIntervalMs?: number
   }) {
     setBusy(true)
     setNotice(null)
@@ -214,6 +273,7 @@ export function RaccoonProxyPool() {
     try {
       const next = await updateRaccoonProxy(id, { enabled })
       setStatus(next)
+      setTestResults((prev) => ({ ...prev, [id]: "" }))
     } catch (err: any) {
       setNotice({ tone: "error", text: err?.message ?? String(err) })
     } finally {
@@ -240,12 +300,16 @@ export function RaccoonProxyPool() {
     try {
       const res = await testRaccoonProxy(id)
       setStatus(res.status)
-      setNotice({
-        tone: res.result.ok ? "ok" : "error",
-        text: res.result.ok
-          ? `代理连通正常（HTTP ${res.result.status ?? 200}，${res.result.latencyMs}ms）`
-          : `代理测试失败：${res.result.error ?? "未知错误"}`,
-      })
+      const item = res.status.proxies.find((p) => p.id === id)
+      const text = res.result.recovered
+        ? "连续两次恢复检测通过，代理已重新启用"
+        : item?.recovery && res.result.recovered === false
+          ? res.result.ok
+            ? "恢复检测通过 1/2，再通过一次即可自动启用"
+            : `恢复检测失败，代理保持停用（${item.recovery.lastFailure || "重测未通过"}）`
+          : proxyTestText(res.result)
+      setTestResults((prev) => ({ ...prev, [id]: "" }))
+      setNotice({ tone: res.result.ok ? "ok" : "error", text })
     } catch (err: any) {
       setNotice({ tone: "error", text: err?.message ?? String(err) })
     } finally {
@@ -259,10 +323,13 @@ export function RaccoonProxyPool() {
     try {
       const res = await testAllRaccoonProxies()
       setStatus(res.status)
+      setTestResults(Object.fromEntries(res.results.map((r) => [r.id, proxyTestText(r)])))
+      const connected = res.results.filter((r) => r.connected).length
       const okCount = res.results.filter((r) => r.ok).length
+      const disabled = res.results.filter((r) => r.accountTest?.proxyDisabled).length
       setNotice({
         tone: okCount === res.results.length ? "ok" : "error",
-        text: `批量测试完成：${okCount}/${res.results.length} 个代理可用`,
+        text: `共测试 ${res.results.length} 个代理，${connected} 个连通，${okCount} 个通过账号重测，自动停用 ${disabled} 个`,
       })
     } catch (err: any) {
       setNotice({ tone: "error", text: err?.message ?? String(err) })
@@ -278,19 +345,9 @@ export function RaccoonProxyPool() {
     try {
       const result = await retestRaccoonAccountOnProxy(proxyId, accountId)
       setStatus(result.status)
-      if (!result.direct.ok) {
-        setNotice({
-          tone: "error",
-          text: `${nickname} 直连测试未通过，未停用代理：${result.direct.message ?? "账号不可用"}`,
-        })
-      } else if (result.proxied?.ok) {
-        setNotice({ tone: "ok", text: `${nickname} 直连和指定代理测试均通过` })
-      } else {
-        setNotice({
-          tone: "error",
-          text: `${nickname} 直连可用，但指定代理测试失败，代理已自动停用：${result.proxied?.message ?? "代理下账号不可用"}`,
-        })
-      }
+      const text = accountTestText(result, nickname)
+      setTestResults((prev) => ({ ...prev, [proxyId]: "" }))
+      setNotice({ tone: result.proxied?.ok ? "ok" : "error", text })
     } catch (err: any) {
       setNotice({ tone: "error", text: err?.message ?? String(err) })
     } finally {
@@ -341,6 +398,7 @@ export function RaccoonProxyPool() {
 
   const summary = status?.summary ?? { total: 0, enabled: 0, healthy: 0 }
   const accounts = status?.accounts ?? []
+  const activeProxyIds = new Set(status?.proxies.map((p) => p.id))
   const dotClass = status?.enabled ? (summary.healthy > 0 ? styles.dotOk : styles.dotWarn) : undefined
   const btnText =
     status && summary.total > 0
@@ -472,7 +530,58 @@ export function RaccoonProxyPool() {
                         全部不可用时回退直连
                       </label>
                     </div>
+                    <div className={styles.field}>
+                      <span>故障代理恢复</span>
+                      <label className={styles.toggleLabel}>
+                        <input
+                          type="checkbox"
+                          checked={status?.autoRecoveryEnabled !== false}
+                          disabled={busy || loading || testing}
+                          onChange={(e) => void onSettingsChange({ autoRecoveryEnabled: e.target.checked })}
+                        />
+                        自动检测并恢复
+                      </label>
+                    </div>
+                    <div className={styles.field}>
+                      <label htmlFor="c2a-raccoon-recovery">恢复检测间隔（分钟）</label>
+                      <input
+                        key={status?.recoveryIntervalMs}
+                        id="c2a-raccoon-recovery"
+                        type="number"
+                        min={1}
+                        max={1440}
+                        className={styles.input}
+                        defaultValue={(status?.recoveryIntervalMs ?? 600000) / 60000}
+                        disabled={busy || loading || testing || status?.autoRecoveryEnabled === false}
+                        onBlur={(e) => {
+                          const minutes = e.currentTarget.valueAsNumber
+                          if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+                            e.currentTarget.value = String((status?.recoveryIntervalMs ?? 600000) / 60000)
+                            setNotice({ tone: "error", text: "恢复检测间隔请填写 1 至 1440 之间的整数" })
+                            return
+                          }
+                          if (minutes * 60000 !== status?.recoveryIntervalMs)
+                            void onSettingsChange({ recoveryIntervalMs: minutes * 60000 })
+                        }}
+                      />
+                    </div>
+                    <div className={styles.recoveryHelp}>
+                      代理池开启时，仅检测故障停用的代理。连通、直连和代理重测连续两轮通过后自动启用。检测会调用模型，可能消耗积分。
+                    </div>
                   </div>
+
+                  {status && (
+                    <ResinPanel
+                      pool={status}
+                      disabled={busy || testing || loading}
+                      setBusy={setBusy}
+                      onUpdate={(next) => {
+                        setStatus(next)
+                        setNotice(null)
+                        setTestResults({})
+                      }}
+                    />
+                  )}
 
                   <div className={styles.addBox}>
                     <div className={styles.addTabs}>
@@ -566,7 +675,7 @@ export function RaccoonProxyPool() {
                       <button
                         type="button"
                         className="dim-jh-btn"
-                        disabled={testingAll || summary.enabled === 0}
+                        disabled={busy || testing || summary.enabled === 0}
                         onClick={() => void onTestAll()}
                       >
                         {testingAll ? "测试中…" : "全部测试"}
@@ -574,7 +683,7 @@ export function RaccoonProxyPool() {
                       <button
                         type="button"
                         className="dim-jh-btn"
-                        disabled={busy || summary.total === 0}
+                        disabled={busy || testing || summary.total === 0}
                         onClick={() => void onResetHealth()}
                       >
                         重置冷却
@@ -584,19 +693,35 @@ export function RaccoonProxyPool() {
 
                   <div className={styles.list}>
                     {!status || status.proxies.length === 0 ? (
-                      <div className={styles.empty}>代理池为空，请先在上方添加至少一条代理地址。</div>
+                      <div className={styles.empty}>
+                        {status?.resin?.enabled
+                          ? "暂无可路由的 Resin 节点，等待下次同步。"
+                          : "代理池为空，请先添加代理或配置 Resin。"}
+                      </div>
                     ) : (
                       status.proxies.map((item) => {
                         const coolingSec = Math.ceil(item.cooldownLeftMs / 1000)
-                        const badgeText = !item.enabled ? "已停用" : coolingSec > 0 ? `冷却中 ${coolingSec}s` : "健康"
-                        const badgeClass = !item.enabled
-                          ? styles.badgeMuted
-                          : coolingSec > 0
-                            ? styles.badgeWarn
-                            : styles.badgeOk
+                        const recovery = item.recovery
+                        const badgeText = recovery
+                          ? "故障停用"
+                          : !item.enabled
+                            ? "手动停用"
+                            : coolingSec > 0
+                              ? `冷却中 ${coolingSec}s`
+                              : "健康"
+                        const badgeClass = recovery
+                          ? styles.badgeWarn
+                          : !item.enabled
+                            ? styles.badgeMuted
+                            : coolingSec > 0
+                              ? styles.badgeWarn
+                              : styles.badgeOk
                         const assigned = item.assignedAccounts ?? []
                         return (
-                          <div key={item.id} className={clsx(styles.item, !item.enabled && styles.itemDisabled)}>
+                          <div
+                            key={item.id}
+                            className={clsx(styles.item, !item.enabled && !recovery && styles.itemDisabled)}
+                          >
                             <div className={styles.itemMain}>
                               <div className={styles.itemTop}>
                                 <span className={styles.url}>{item.url}</span>
@@ -618,6 +743,23 @@ export function RaccoonProxyPool() {
                                   <span className={styles.itemErr}>最近错误：{item.lastError}</span>
                                 ) : null}
                               </div>
+                              {recovery && (
+                                <div className={styles.recoveryInfo}>
+                                  <span>{recovery.reason}</span>
+                                  <span>连续通过 {recovery.successes}/2</span>
+                                  <span>
+                                    {recovery.nextCheckAt == null
+                                      ? "自动恢复已暂停"
+                                      : `下次检测 ${new Date(recovery.nextCheckAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}`}
+                                  </span>
+                                  {recovery.lastFailure && (
+                                    <span className={styles.itemErr}>上次检测 · {recovery.lastFailure}</span>
+                                  )}
+                                </div>
+                              )}
+                              {testResults[item.id] ? (
+                                <div className={styles.itemMeta}>上次测试 · {testResults[item.id]}</div>
+                              ) : null}
                               {assigned.length > 0 ? (
                                 <div className={styles.assignedRow}>
                                   {assigned.map((acc) => (
@@ -631,7 +773,7 @@ export function RaccoonProxyPool() {
                                       <button
                                         type="button"
                                         className={styles.retestButton}
-                                        disabled={retestingKey !== null || testingAll}
+                                        disabled={busy || testing}
                                         aria-label={`重测 ${acc.nickname}`}
                                         onClick={() => void onRetestAccount(item.id, acc.accountId, acc.nickname)}
                                       >
@@ -646,27 +788,43 @@ export function RaccoonProxyPool() {
                               <button
                                 type="button"
                                 className="dim-jh-btn"
-                                disabled={testingId === item.id || testingAll}
+                                disabled={busy || testing}
                                 onClick={() => void onTestProxy(item.id)}
                               >
-                                {testingId === item.id ? "测试中…" : "测试"}
+                                {testingId === item.id
+                                  ? "测试中…"
+                                  : recovery?.nextCheckAt != null
+                                    ? "立即检测恢复"
+                                    : "测试"}
                               </button>
+                              {recovery && (
+                                <button
+                                  type="button"
+                                  className="dim-jh-btn"
+                                  disabled={busy || testing}
+                                  onClick={() => void onToggleProxy(item.id, false)}
+                                >
+                                  转为手动停用
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="dim-jh-btn"
-                                disabled={busy}
+                                disabled={busy || testing}
                                 onClick={() => void onToggleProxy(item.id, !item.enabled)}
                               >
                                 {item.enabled ? "停用" : "启用"}
                               </button>
-                              <button
-                                type="button"
-                                className="dim-jh-btn"
-                                disabled={busy}
-                                onClick={() => void onDeleteProxy(item.id)}
-                              >
-                                删除
-                              </button>
+                              {!item.resinSlot && (
+                                <button
+                                  type="button"
+                                  className="dim-jh-btn"
+                                  disabled={busy || testing}
+                                  onClick={() => void onDeleteProxy(item.id)}
+                                >
+                                  删除
+                                </button>
+                              )}
                             </div>
                           </div>
                         )
@@ -691,6 +849,9 @@ export function RaccoonProxyPool() {
                               ? styles.badgeWarn
                               : styles.badgeMuted
                         const isEditing = editingAccountId === acc.accountId
+                        const parkedIds = (isEditing ? draftProxyIds : acc.boundProxyIds).filter(
+                          (id) => !activeProxyIds.has(id),
+                        )
                         return (
                           <div key={acc.accountId} className={styles.accountCard}>
                             <div className={styles.accountRow}>
@@ -703,13 +864,18 @@ export function RaccoonProxyPool() {
                                   ) : null}
                                 </div>
                                 <div className={styles.accountSub}>当前生效：{acc.effectiveProxyLabel}</div>
+                                {parkedIds.length > 0 && (
+                                  <div className={styles.accountSub}>
+                                    保留了 {parkedIds.length} 条暂时移出代理池的 Resin 绑定
+                                  </div>
+                                )}
                               </div>
                               <div className={styles.itemActions}>
                                 {acc.boundProxyIds.length > 0 && !isEditing ? (
                                   <button
                                     type="button"
                                     className="dim-jh-btn"
-                                    disabled={busy}
+                                    disabled={busy || testing}
                                     onClick={() => void onSaveBinding(acc.accountId, [])}
                                   >
                                     恢复自动均衡
@@ -718,7 +884,7 @@ export function RaccoonProxyPool() {
                                 <button
                                   type="button"
                                   className="dim-jh-btn"
-                                  disabled={busy || (status?.proxies.length ?? 0) === 0}
+                                  disabled={busy || (!isEditing && (status?.proxies.length ?? 0) === 0)}
                                   onClick={() =>
                                     isEditing
                                       ? setEditingAccountId(null)
@@ -733,9 +899,20 @@ export function RaccoonProxyPool() {
                             {isEditing ? (
                               <div className={styles.bindingEditor}>
                                 <span className={styles.bindingHint}>
-                                  勾选该账号专属绑定的 IP（可多选）；全不选则按每 IP 自动均衡分配：
+                                  勾选该账号专属绑定的代理（可多选），清空全部绑定后恢复自动均衡。
                                 </span>
                                 <div className={styles.bindingChecks}>
+                                  {parkedIds.length > 0 && (
+                                    <button
+                                      type="button"
+                                      className="dim-jh-btn"
+                                      onClick={() =>
+                                        setDraftProxyIds((ids) => ids.filter((id) => activeProxyIds.has(id)))
+                                      }
+                                    >
+                                      清除暂时移出的绑定
+                                    </button>
+                                  )}
                                   {(status?.proxies ?? []).map((proxy) => (
                                     <label key={proxy.id} className={styles.bindingOption}>
                                       <input
@@ -755,7 +932,7 @@ export function RaccoonProxyPool() {
                                     type="button"
                                     className="dim-jh-btn"
                                     data-kind="primary"
-                                    disabled={busy}
+                                    disabled={busy || testing}
                                     onClick={() => void onSaveBinding(acc.accountId, draftProxyIds)}
                                   >
                                     保存绑定

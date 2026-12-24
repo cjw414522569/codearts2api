@@ -108,6 +108,22 @@
   color: var(--c2a-muted, #6b7280);
 }
 
+.recoveryHelp {
+  grid-column: 1 / -1;
+  color: var(--c2a-muted, #6b7280);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.recoveryInfo {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--c2a-text, #1f2329);
+}
+
 .toggleLabel {
   display: inline-flex;
   align-items: center;
@@ -306,6 +322,9 @@
 
 .itemActions {
   display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 48%;
   align-items: center;
   gap: 6px;
   flex: none;
@@ -432,6 +451,6 @@
   }
 
   .itemActions {
-    justify-content: flex-end;
+    max-width: 100%;
   }
 }

@@ -21,11 +21,29 @@ import {
   type ParsedProxyUrl,
   type ProxyTransportOptions,
 } from "./proxy-transport.ts"
-import { createRaccoonBalanceThrottle } from "./raccoon-balance-throttle.ts"
+import {
+  createResinSync,
+  MAX_RESIN_SLOTS,
+  ResinError,
+  resinProxyUrl,
+  type ResinState,
+  type ResinStatus,
+} from "./resin-sync.ts"
+import { createRaccoonBalanceThrottle, isRaccoonBalanceRequest } from "./raccoon-balance-throttle.ts"
 
 export type ProxyStrategy = "account-balanced" | "round-robin" | "random"
 
+/** 仅故障停用时存在。恢复进度与临时冷却分开，避免重置健康计数改变停用意图。 */
+export interface ProxyRecovery {
+  readonly reason: string
+  readonly lastCheckAt: number
+  readonly successes: number
+  readonly lastFailure?: string
+}
+
 export interface RaccoonProxyEntry {
+  resinSlot?: number
+  recovery?: ProxyRecovery
   id: string
   url: string
   name: string
@@ -40,6 +58,8 @@ export interface RaccoonProxyPoolConfig {
   /** IP 停用或冷却不可用时，是否允许受影响账号自动均衡到其他健康 IP。 */
   rebalanceOnFailure: boolean
   cooldownMs: number
+  autoRecoveryEnabled: boolean
+  recoveryIntervalMs: number
   proxies: RaccoonProxyEntry[]
   /** 账号单独绑定的代理 ID 列表：accountId -> proxyId[]（空数组或未配置表示自动均衡）。 */
   accountBindings: Record<string, string[]>
@@ -68,6 +88,8 @@ export interface AssignedAccountRef {
 }
 
 export interface RaccoonProxyView {
+  resinSlot?: number
+  recovery?: ProxyRecovery & { nextCheckAt: number | null }
   id: string
   url: string
   name: string
@@ -99,11 +121,14 @@ export interface RaccoonAccountBindingView {
 }
 
 export interface RaccoonProxyPoolStatus {
+  resin?: ResinStatus
   enabled: boolean
   strategy: ProxyStrategy
   fallbackDirect: boolean
   rebalanceOnFailure: boolean
   cooldownMs: number
+  autoRecoveryEnabled: boolean
+  recoveryIntervalMs: number
   summary: {
     total: number
     enabled: number
@@ -121,6 +146,8 @@ interface RaccoonAccountRecord {
 }
 
 const FILE_NAME = "raccoon-proxy-pool.json"
+const DEFAULT_RECOVERY_INTERVAL_MS = 10 * 60_000
+const REQUIRED_RECOVERY_SUCCESSES = 2
 const DEFAULT_COOLDOWN_MS = 60_000
 const MIN_COOLDOWN_MS = 5_000
 const MAX_COOLDOWN_MS = 3_600_000
@@ -149,9 +176,14 @@ type RaccoonFetchHandler = (
   baseFetch: typeof fetch,
 ) => Promise<Response>
 
+export interface ProbeTrace {
+  status?: number
+  transportFailed?: boolean
+}
+
 type RaccoonRequestOverride =
-  | { kind: "direct" }
-  | { kind: "proxy"; proxyId: string; accountId?: string; suppressAccountDisable: boolean }
+  | { kind: "direct"; trace?: ProbeTrace }
+  | { kind: "proxy"; proxyId: string; accountId?: string; trace?: ProbeTrace }
 
 /**
  * 进程级 Raccoon fetch 钩子栈：支持多个宿主实例并发创建与任意顺序卸载，
@@ -214,6 +246,8 @@ function defaultConfig(): RaccoonProxyPoolConfig {
     fallbackDirect: true,
     rebalanceOnFailure: true,
     cooldownMs: DEFAULT_COOLDOWN_MS,
+    autoRecoveryEnabled: true,
+    recoveryIntervalMs: DEFAULT_RECOVERY_INTERVAL_MS,
     proxies: [],
     accountBindings: {},
   }
@@ -244,6 +278,11 @@ function normalizeCooldownMs(value: unknown): number {
   const num = typeof value === "number" ? value : Number(value)
   if (!Number.isFinite(num)) return DEFAULT_COOLDOWN_MS
   return Math.min(MAX_COOLDOWN_MS, Math.max(MIN_COOLDOWN_MS, Math.round(num)))
+}
+
+function recoveryInterval(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_RECOVERY_INTERVAL_MS
+  return Math.max(1, Math.min(1440, Math.round(value / 60_000))) * 60_000
 }
 
 function isAbortError(error: unknown, signal?: AbortSignal | null): boolean {
@@ -290,9 +329,12 @@ export interface RaccoonProxyPoolOptions {
   /** Raccoon 余额端点 HTTP 级缓存时长（默认 10 分钟，跟随 CODEARTS2API_CREDITS_CACHE_TTL_MS）。 */
   balanceThrottleTtlMs?: number
   resolveCredential?: (ref: string) => Promise<string | undefined>
+  currentAccountId?: () => string | undefined
+  listAccounts?: () => RaccoonAccountRecord[] | undefined
+  onProxyUnavailable?: (accountId: string) => void
   onRaccoonAuthRejected?: (accessToken: string, status: 401 | 403) => void
-  onRaccoonHttp502?: (info: { accessToken: string; url: string }) => Promise<unknown> | unknown
-  /** 代理转发成功（2xx/3xx/4xx，非 5xx）时回调，用于清空账号的连续 502 计数。 */
+  onRaccoonHttp502?: (info: { accessToken: string; url: string; accountId?: string }) => Promise<unknown> | unknown
+  /** 实际对话或余额请求成功时清空连续 502 计数。 */
   onRaccoonSuccess?: (info: { accountId?: string; url: string }) => void
   transport?: (
     input: FetchInput,
@@ -302,7 +344,17 @@ export interface RaccoonProxyPoolOptions {
   ) => Promise<Response>
 }
 
+interface ProxyLinkTest {
+  id: string
+  ok: boolean
+  status?: number
+  latencyMs: number
+  egressIp?: string
+  error?: string
+}
+
 export interface RaccoonProxyPoolService {
+  resin: ReturnType<typeof createResinSync>
   load(): Promise<void>
   getStatus(): RaccoonProxyPoolStatus
   getStatusAsync(): Promise<RaccoonProxyPoolStatus>
@@ -312,6 +364,8 @@ export interface RaccoonProxyPoolService {
     fallbackDirect?: boolean
     rebalanceOnFailure?: boolean
     cooldownMs?: number
+    autoRecoveryEnabled?: boolean
+    recoveryIntervalMs?: number
   }): Promise<RaccoonProxyPoolStatus>
   addProxy(input: { url: string; name?: string; enabled?: boolean }): Promise<{
     entry: RaccoonProxyView
@@ -327,28 +381,19 @@ export interface RaccoonProxyPoolService {
   deleteProxy(id: string): Promise<RaccoonProxyPoolStatus>
   setAccountBinding(accountId: string, proxyIds: string[]): Promise<RaccoonProxyPoolStatus>
   resetHealth(id?: string): RaccoonProxyPoolStatus
-  runDirect<T>(fn: () => Promise<T>): Promise<T>
-  runWithProxy<T>(proxyId: string, accountId: string | undefined, fn: () => Promise<T>): Promise<T>
-  /** 临时强制所有 Raccoon 请求走指定代理（用于后台自动补号，确保浏览器与发码同出口 IP）；传 null 清除。 */
-  setForcedProxy(proxyId: string | null): void
-  /** 返回已启用的代理（含原始 URL，仅供宿主内部使用，不对外暴露）。 */
+  runForAccount<T>(accountId: string, fn: () => Promise<T>, trace?: ProbeTrace): Promise<T>
+  forgetAccount(accountId: string): Promise<void>
+  reconcileAccounts(accounts: RaccoonAccountRecord[]): Promise<void>
+  runDirect<T>(fn: () => Promise<T>, trace?: ProbeTrace): Promise<T>
+  runWithProxy<T>(proxyId: string, accountId: string | undefined, fn: () => Promise<T>, trace?: ProbeTrace): Promise<T>
+  disableForFailure(id: string, reason: string): Promise<boolean>
+  recoveryTarget(id: string): ProxyRecovery | undefined
+  dueRecoveryIds(): string[]
+  finishRecovery(id: string, target: ProxyRecovery, failure?: string): Promise<boolean>
+  /** 返回代理及启用状态（含原始 URL，仅供宿主内部使用，不对外暴露）。 */
   listEnabledProxyUrls(): Array<{ id: string; url: string; enabled: boolean }>
-  testProxy(id: string): Promise<{
-    id: string
-    ok: boolean
-    status?: number
-    latencyMs: number
-    error?: string
-  }>
-  testAllProxies(): Promise<
-    Array<{
-      id: string
-      ok: boolean
-      status?: number
-      latencyMs: number
-      error?: string
-    }>
-  >
+  testProxy(id: string): Promise<ProxyLinkTest>
+  testAllProxies(test?: (id: string, index: number) => Promise<ProxyLinkTest>): Promise<ProxyLinkTest[]>
   fetchWithPool(
     input: FetchInput,
     init: RequestInit | undefined,
@@ -363,28 +408,57 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
   const file = join(options.home, FILE_NAME)
   const stateFile = join(options.home, "jet-hub", "state.json")
   const probeUrl = options.probeUrl ?? DEFAULT_PROBE_URL
-  const egressProbeUrl = options.egressProbeUrl ?? (options.transport ? null : DEFAULT_EGRESS_PROBE_URL)
+  const egressProbeUrl =
+    options.egressProbeUrl === undefined
+      ? options.transport
+        ? null
+        : DEFAULT_EGRESS_PROBE_URL
+      : options.egressProbeUrl
   const now = options.now ?? (() => Date.now())
   const transport = options.transport ?? fetchViaProxy
   const balanceThrottle = createRaccoonBalanceThrottle({ ttlMs: options.balanceThrottleTtlMs, now })
 
   let config: RaccoonProxyPoolConfig = defaultConfig()
+  // 缩容的代理退出路由和后台探测，但保留 ID、停用状态及绑定，扩容时复用。
+  let parked: RaccoonProxyEntry[] = []
+  const resin = createResinSync(now, applyResin, save)
   const healthMap = new Map<string, RaccoonProxyHealth>()
   let cachedAccounts: RaccoonAccountRecord[] = []
   let tokenMapAt = 0
+  let tokenGeneration = 0
   let tokenToAccountId = new Map<string, string>()
   let rrCursor = 0
   let writeChain = Promise.resolve()
   const requestOverride = new AsyncLocalStorage<RaccoonRequestOverride>()
-  let forcedProxyId: string | null = null
+  const accountScope = new AsyncLocalStorage<{ accountId: string; trace?: ProbeTrace }>()
 
-  async function runDirect<T>(fn: () => Promise<T>): Promise<T> {
-    return requestOverride.run({ kind: "direct" }, fn)
+  function runForAccount<T>(accountId: string, fn: () => Promise<T>, trace?: ProbeTrace): Promise<T> {
+    return accountScope.run({ accountId, trace }, fn)
   }
 
-  async function runWithProxy<T>(proxyId: string, accountId: string | undefined, fn: () => Promise<T>): Promise<T> {
+  function runDirect<T>(fn: () => Promise<T>, trace?: ProbeTrace): Promise<T> {
+    return requestOverride.run({ kind: "direct", trace }, fn)
+  }
+
+  async function runWithProxy<T>(
+    proxyId: string,
+    accountId: string | undefined,
+    fn: () => Promise<T>,
+    trace?: ProbeTrace,
+  ): Promise<T> {
     if (!config.proxies.some((proxy) => proxy.id === proxyId)) throw new Error("未找到指定代理")
-    return requestOverride.run({ kind: "proxy", proxyId, accountId, suppressAccountDisable: true }, fn)
+    return requestOverride.run({ kind: "proxy", proxyId, accountId, trace }, fn)
+  }
+
+  async function forgetAccount(accountId: string) {
+    delete config.accountBindings[accountId]
+    for (const health of healthMap.values()) delete health.accountStates[accountId]
+    cachedAccounts = cachedAccounts.filter((a) => a.id !== accountId)
+    tokenGeneration++
+    tokenToAccountId.clear()
+    tokenMapAt = 0
+    balanceThrottle.clear()
+    await save()
   }
 
   function healthOf(id: string): RaccoonProxyHealth {
@@ -401,6 +475,8 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
   }
 
   async function refreshAccountsFromDisk(): Promise<RaccoonAccountRecord[]> {
+    const live = options.listAccounts?.()
+    if (live) return (cachedAccounts = live)
     const state = await readJson(stateFile)
     const raw = state?.accounts
     const list: any[] = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? Object.values(raw) : []
@@ -419,26 +495,95 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     if (!accessToken || !options.resolveCredential) return undefined
     const ts = now()
     if (ts - tokenMapAt < TOKEN_CACHE_TTL_MS && tokenToAccountId.has(accessToken)) {
-      return tokenToAccountId.get(accessToken)
+      const hit = tokenToAccountId.get(accessToken)
+      const live = options.listAccounts?.()
+      if (!live || live.some((a) => a.enabled && a.id === hit)) return hit
     }
+    const generation = tokenGeneration
     const accounts = await refreshAccountsFromDisk()
     const nextMap = new Map<string, string>()
+    const ambiguous = new Set<string>()
     for (const acc of accounts) {
-      if (!acc.credentialRef) continue
+      if (!acc.enabled || !acc.credentialRef) continue
       try {
         const raw = await options.resolveCredential(acc.credentialRef)
         if (!raw) continue
         const parsed = JSON.parse(raw)
         if (parsed && typeof parsed.access_token === "string" && parsed.access_token) {
+          if (nextMap.has(parsed.access_token)) ambiguous.add(parsed.access_token)
           nextMap.set(parsed.access_token, acc.id)
         }
       } catch {
         continue
       }
     }
+    if (generation !== tokenGeneration) return undefined
+    for (const token of ambiguous) nextMap.delete(token)
     tokenToAccountId = nextMap
     tokenMapAt = ts
     return nextMap.get(accessToken)
+  }
+
+  function allEntries() {
+    return [...config.proxies, ...parked]
+  }
+
+  function applyResin(next: ResinState) {
+    const current = new Set(config.proxies)
+    const manual = config.proxies.filter((p) => !p.resinSlot)
+    const manualUrls = new Set(manual.map((p) => new URL(p.url).href))
+    const old = allEntries().filter((p) => p.resinSlot)
+    const bySlot = new Map(old.map((p) => [p.resinSlot, p]))
+    const active: RaccoonProxyEntry[] = []
+    const inactive: RaccoonProxyEntry[] = []
+    const count = next.enabled ? next.snapshot.routableNodeCount : 0
+    const total = Math.max(count, ...old.map((p) => p.resinSlot!))
+    const reset: string[] = []
+    for (let slot = 1; slot <= total; slot++) {
+      const url = resinProxyUrl(next, slot)
+      if (manualUrls.has(new URL(url).href)) throw new ResinError("Resin 会话与手动代理重复，请调整会话前缀")
+      const prev = bySlot.get(slot)
+      let entry: RaccoonProxyEntry
+      if (prev && prev.url === url) entry = prev
+      else {
+        if (prev) reset.push(prev.id)
+        entry = {
+          id: prev?.id ?? randomUUID(),
+          url,
+          name: `Resin · ${next.platform} #${slot}`,
+          resinSlot: slot,
+          enabled: prev?.enabled ?? true,
+          createdAt: prev?.createdAt ?? new Date(now()).toISOString(),
+          ...(prev?.recovery ? { recovery: { reason: prev.recovery.reason, lastCheckAt: now(), successes: 0 } } : {}),
+        }
+      }
+      if (slot <= count) active.push(entry)
+      else {
+        // 丢弃已离开代理池的在途探测，避免复用上一次状态误恢复。
+        if (current.has(entry)) {
+          reset.push(entry.id)
+          entry = {
+            ...entry,
+            ...(entry.recovery
+              ? { recovery: { reason: entry.recovery.reason, lastCheckAt: now(), successes: 0 } }
+              : {}),
+          }
+        }
+        inactive.push(entry)
+      }
+    }
+    for (const id of reset) healthMap.delete(id)
+    parked = inactive
+    // 原地保留已有条目的相对次序，避免每次同步改变手动代理的调度顺序。
+    const remaining = new Map(active.map((p) => [p.id, p]))
+    config.proxies = config.proxies
+      .flatMap((p) => {
+        if (!p.resinSlot) return [p]
+        const entry = remaining.get(p.id)
+        remaining.delete(p.id)
+        return entry ? [entry] : []
+      })
+      .concat([...remaining.values()])
   }
 
   function sanitizeBindings(
@@ -506,6 +651,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     assignedByProxy: Map<string, AssignedAccountRef[]>
   } {
     const proxyById = new Map(config.proxies.map((p) => [p.id, p]))
+    const knownIds = new Set(allEntries().map((p) => p.id))
     const healthyProxies = config.proxies.filter((p) => isProxyHealthy(p, ts))
     const enabledProxies = config.proxies.filter((p) => p.enabled)
     const loadCount = new Map<string, number>(config.proxies.map((p) => [p.id, 0]))
@@ -533,20 +679,13 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     const sortByLoadAsc = (pool: RaccoonProxyEntry[]): RaccoonProxyEntry[] =>
       pool.slice().sort((a, b) => (loadCount.get(a.id) ?? 0) - (loadCount.get(b.id) ?? 0))
 
-    // 合并已知账号（state.json 中的账号 + 已有绑定记录但暂未在列表里的账号）
-    const knownMap = new Map<string, RaccoonAccountRecord>()
-    for (const acc of cachedAccounts) knownMap.set(acc.id, acc)
-    for (const boundAccId of Object.keys(config.accountBindings)) {
-      if (!knownMap.has(boundAccId)) {
-        knownMap.set(boundAccId, { id: boundAccId, nickname: boundAccId, enabled: true })
-      }
-    }
-    const allAccounts = [...knownMap.values()]
+    // 绑定仅是配置，账号是否存在以实际账号池为准。
+    const allAccounts = cachedAccounts
 
     const boundAccounts: RaccoonAccountRecord[] = []
     const autoAccounts: RaccoonAccountRecord[] = []
     for (const acc of allAccounts) {
-      const boundIds = (config.accountBindings[acc.id] ?? []).filter((id) => proxyById.has(id))
+      const boundIds = (config.accountBindings[acc.id] ?? []).filter((id) => knownIds.has(id))
       if (boundIds.length > 0) boundAccounts.push(acc)
       else autoAccounts.push(acc)
     }
@@ -555,7 +694,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
 
     // 第一阶段：处理单独绑定了 IP 的账号
     for (const acc of boundAccounts) {
-      const boundIds = (config.accountBindings[acc.id] ?? []).filter((id) => proxyById.has(id))
+      const boundIds = (config.accountBindings[acc.id] ?? []).filter((id) => knownIds.has(id))
       if (!config.enabled) {
         byAccountId.set(acc.id, { primary: null, candidates: [], mode: "direct" })
         viewMap.set(acc.id, {
@@ -641,15 +780,16 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     // 第二阶段：处理未单独绑定的账号（按每 IP 账号数自动均衡）
     for (const acc of autoAccounts) {
       if (!config.enabled || enabledProxies.length === 0) {
-        byAccountId.set(acc.id, { primary: null, candidates: [], mode: "direct" })
+        const mode = config.enabled && !config.fallbackDirect ? "unavailable" : "direct"
+        byAccountId.set(acc.id, { primary: null, candidates: [], mode })
         viewMap.set(acc.id, {
           accountId: acc.id,
           nickname: acc.nickname,
           enabled: acc.enabled,
           boundProxyIds: [],
           effectiveProxyId: null,
-          effectiveProxyLabel: "直连",
-          mode: "direct",
+          effectiveProxyLabel: mode === "direct" ? "直连" : "无可用代理",
+          mode,
         })
         continue
       }
@@ -748,8 +888,10 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     return {
       id: entry.id,
       url: maskProxyUrl(entry.url),
+      ...(entry.resinSlot ? { resinSlot: entry.resinSlot } : {}),
       name: entry.name,
       enabled: entry.enabled,
+      ...(entry.recovery ? { recovery: { ...entry.recovery, nextCheckAt: nextRecoveryAt(entry) } } : {}),
       createdAt: entry.createdAt,
       healthy: entry.enabled && cooldownLeftMs === 0,
       cooldownLeftMs,
@@ -789,6 +931,9 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
       fallbackDirect: config.fallbackDirect,
       rebalanceOnFailure: config.rebalanceOnFailure,
       cooldownMs: config.cooldownMs,
+      autoRecoveryEnabled: config.autoRecoveryEnabled,
+      recoveryIntervalMs: config.recoveryIntervalMs,
+      resin: resin.status(),
       summary: {
         total: views.length,
         enabled: enabledCount,
@@ -805,7 +950,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
   }
 
   async function save(): Promise<void> {
-    const validIds = new Set(config.proxies.map((p) => p.id))
+    const validIds = new Set(allEntries().map((p) => p.id))
     config.accountBindings = sanitizeBindings(config.accountBindings, validIds)
     const snapshot = {
       enabled: config.enabled,
@@ -813,13 +958,17 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
       fallbackDirect: config.fallbackDirect,
       rebalanceOnFailure: config.rebalanceOnFailure,
       cooldownMs: config.cooldownMs,
-      proxies: config.proxies.map((p) => ({ ...p })),
+      autoRecoveryEnabled: config.autoRecoveryEnabled,
+      recoveryIntervalMs: config.recoveryIntervalMs,
+      resin: resin.state(),
+      // 托管地址从配置派生，避免在状态文件重复存储代理密码。
+      proxies: allEntries().map((p) => ({ ...p, url: p.resinSlot ? undefined : p.url })),
       accountBindings: { ...config.accountBindings },
       health: Object.fromEntries(
         [...healthMap.entries()].map(([id, value]) => [id, { ...value, accountStates: { ...value.accountStates } }]),
       ),
     }
-    writeChain = writeChain.then(() => writeJsonAtomic(file, snapshot))
+    writeChain = writeChain.catch(() => {}).then(() => writeJsonAtomic(file, snapshot))
     await writeChain
   }
 
@@ -836,24 +985,49 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
       config = defaultConfig()
       return
     }
+    resin.restore(raw.resin)
+    const source = resin.state()
     const proxies: RaccoonProxyEntry[] = []
     if (Array.isArray(raw.proxies)) {
       for (const item of raw.proxies) {
-        if (!item || typeof item !== "object" || typeof item.url !== "string") continue
+        if (!item || typeof item !== "object") continue
+        const slot = item.resinSlot
+        if (slot !== undefined && (!source || !Number.isSafeInteger(slot) || slot < 1 || slot > MAX_RESIN_SLOTS))
+          continue
+        const url = slot ? resinProxyUrl(source!, slot) : item.url
+        if (typeof url !== "string") continue
         try {
-          parseProxyUrl(item.url)
+          parseProxyUrl(url)
         } catch {
           continue
         }
+        // 旧配置没有停用来源，永远按手动停用处理。
+        const state = item.enabled === false ? item.recovery : undefined
+        const recovery: ProxyRecovery | undefined =
+          typeof state?.reason === "string" &&
+          state.reason &&
+          Number.isFinite(state.lastCheckAt) &&
+          state.lastCheckAt >= 0
+            ? {
+                reason: state.reason,
+                lastCheckAt: Math.min(now(), state.lastCheckAt),
+                successes: state.successes === 1 ? 1 : 0,
+                ...(typeof state.lastFailure === "string" ? { lastFailure: state.lastFailure } : {}),
+              }
+            : undefined
         proxies.push({
+          ...(recovery ? { recovery } : {}),
           id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : randomUUID(),
-          url: item.url.trim(),
+          url: url.trim(),
+          ...(slot ? { resinSlot: slot } : {}),
           name: typeof item.name === "string" ? item.name.trim() : "",
           enabled: item.enabled !== false,
           createdAt: typeof item.createdAt === "string" ? item.createdAt : new Date().toISOString(),
         })
       }
     }
+    const count = source?.enabled ? source.snapshot.routableNodeCount : 0
+    parked = proxies.filter((p) => p.resinSlot && p.resinSlot > count)
     const validIds = new Set(proxies.map((p) => p.id))
     const rawBindings =
       raw.accountBindings && typeof raw.accountBindings === "object" && !Array.isArray(raw.accountBindings)
@@ -865,7 +1039,9 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
       fallbackDirect: raw.fallbackDirect !== false,
       rebalanceOnFailure: raw.rebalanceOnFailure !== false,
       cooldownMs: normalizeCooldownMs(raw.cooldownMs),
-      proxies,
+      autoRecoveryEnabled: raw.autoRecoveryEnabled !== false,
+      recoveryIntervalMs: recoveryInterval(raw.recoveryIntervalMs),
+      proxies: proxies.filter((p) => !p.resinSlot || p.resinSlot <= count),
       accountBindings: sanitizeBindings(rawBindings, validIds),
     }
     healthMap.clear()
@@ -874,6 +1050,33 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
         if (validIds.has(id)) healthMap.set(id, normalizeHealth(value))
       }
     }
+    // 仅在权威账号池已装载后清理历史孤立绑定，读取失败时不能清空用户配置。
+    const live = options.listAccounts?.()
+    if (live) await reconcileAccounts(live)
+  }
+
+  async function reconcileAccounts(accounts: RaccoonAccountRecord[]) {
+    const ids = new Set(accounts.map((a) => a.id))
+    let dirty = false
+    for (const id of Object.keys(config.accountBindings)) {
+      if (!ids.has(id)) {
+        delete config.accountBindings[id]
+        dirty = true
+      }
+    }
+    for (const health of healthMap.values()) {
+      for (const id of Object.keys(health.accountStates)) {
+        if (!ids.has(id)) {
+          delete health.accountStates[id]
+          dirty = true
+        }
+      }
+    }
+    cachedAccounts = accounts
+    tokenGeneration++
+    tokenToAccountId.clear()
+    balanceThrottle.clear()
+    if (dirty) await save()
   }
 
   async function updateSettings(patch: {
@@ -882,8 +1085,17 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     fallbackDirect?: boolean
     rebalanceOnFailure?: boolean
     cooldownMs?: number
+    autoRecoveryEnabled?: boolean
+    recoveryIntervalMs?: number
   }): Promise<RaccoonProxyPoolStatus> {
+    const wasRecovering = config.enabled && config.autoRecoveryEnabled
     if (typeof patch.enabled === "boolean") config.enabled = patch.enabled
+    if (typeof patch.autoRecoveryEnabled === "boolean") config.autoRecoveryEnabled = patch.autoRecoveryEnabled
+    if (patch.recoveryIntervalMs !== undefined) config.recoveryIntervalMs = recoveryInterval(patch.recoveryIntervalMs)
+    if (wasRecovering && !(config.enabled && config.autoRecoveryEnabled)) {
+      // 使暂停前开始的检测失效，即使检测结束前重新打开开关也不会恢复代理。
+      for (const proxy of config.proxies) if (proxy.recovery) proxy.recovery = { ...proxy.recovery }
+    }
     if (patch.strategy !== undefined) config.strategy = normalizeStrategy(patch.strategy)
     if (typeof patch.fallbackDirect === "boolean") config.fallbackDirect = patch.fallbackDirect
     if (typeof patch.rebalanceOnFailure === "boolean") config.rebalanceOnFailure = patch.rebalanceOnFailure
@@ -898,7 +1110,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     enabled?: boolean
   }): Promise<{ entry: RaccoonProxyView; status: RaccoonProxyPoolStatus }> {
     const parsed = parseProxyUrl(input.url)
-    if (config.proxies.some((p) => p.url === parsed.raw)) {
+    if (allEntries().some((p) => new URL(p.url).href === new URL(parsed.raw).href)) {
       throw new Error("代理池中已存在相同的代理地址")
     }
     const entry: RaccoonProxyEntry = {
@@ -925,7 +1137,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     let added = 0
     let skipped = 0
     const errors: string[] = []
-    const existing = new Set(config.proxies.map((p) => p.url))
+    const existing = new Set(allEntries().map((p) => new URL(p.url).href))
 
     for (let i = 0; i < lines.length; i += 1) {
       const trimmed = lines[i].trim()
@@ -950,11 +1162,11 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
         errors.push(`第 ${i + 1} 行：${errorMessage(err)}`)
         continue
       }
-      if (existing.has(parsed.raw)) {
+      if (existing.has(new URL(parsed.raw).href)) {
         skipped += 1
         continue
       }
-      existing.add(parsed.raw)
+      existing.add(new URL(parsed.raw).href)
       config.proxies.push({
         id: randomUUID(),
         url: parsed.raw,
@@ -973,28 +1185,95 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     id: string,
     patch: { url?: string; name?: string; enabled?: boolean },
   ): Promise<RaccoonProxyPoolStatus> {
-    const target = config.proxies.find((p) => p.id === id)
-    if (!target) throw new Error("未找到指定代理")
+    const index = config.proxies.findIndex((p) => p.id === id)
+    if (index === -1) throw new Error("未找到指定代理")
+    const target = { ...config.proxies[index] }
+    if (target.resinSlot && (patch.url !== undefined || patch.name !== undefined))
+      throw new Error("Resin 托管代理请在同步设置中修改")
     if (typeof patch.url === "string" && patch.url.trim() !== "") {
       const parsed = parseProxyUrl(patch.url)
-      if (config.proxies.some((p) => p.id !== id && p.url === parsed.raw)) {
+      if (allEntries().some((p) => p.id !== id && new URL(p.url).href === new URL(parsed.raw).href)) {
         throw new Error("代理池中已存在相同的代理地址")
       }
       if (target.url !== parsed.raw) {
         target.url = parsed.raw
+        delete target.recovery
         healthMap.set(id, defaultHealth())
       }
     }
     if (typeof patch.name === "string") target.name = patch.name.trim()
-    if (typeof patch.enabled === "boolean") target.enabled = patch.enabled
+    if (typeof patch.enabled === "boolean") {
+      target.enabled = patch.enabled
+      delete target.recovery
+    }
+    config.proxies[index] = target
     await save()
     return getStatusAsync()
+  }
+
+  async function disableForFailure(id: string, reason: string): Promise<boolean> {
+    const index = config.proxies.findIndex((p) => p.id === id && p.enabled)
+    if (index < 0) return false
+    config.proxies[index] = {
+      ...config.proxies[index],
+      enabled: false,
+      recovery: { reason, lastCheckAt: now(), successes: 0 },
+    }
+    await save()
+    return true
+  }
+
+  function nextRecoveryAt(entry: RaccoonProxyEntry): number | null {
+    if (!config.enabled || !config.autoRecoveryEnabled || entry.enabled || !entry.recovery) return null
+    return entry.recovery.lastCheckAt + config.recoveryIntervalMs
+  }
+
+  function recoveryTarget(id: string) {
+    const entry = config.proxies.find((p) => p.id === id)
+    return entry && nextRecoveryAt(entry) !== null ? entry.recovery : undefined
+  }
+
+  function dueRecoveryIds() {
+    if (!config.enabled || !config.autoRecoveryEnabled) return []
+    const ts = now()
+    return config.proxies
+      .filter((entry) => {
+        const next = nextRecoveryAt(entry)
+        return next !== null && next <= ts
+      })
+      .map((entry) => entry.id)
+  }
+
+  async function finishRecovery(id: string, target: ProxyRecovery, failure?: string): Promise<boolean> {
+    // 只接受本次故障的结果。手动停用、换地址、删除或另一轮检测完成后，旧结果无效。
+    if (!target || recoveryTarget(id) !== target) return false
+    const entry = config.proxies.find((p) => p.id === id)!
+    const successes = failure ? 0 : target.successes + 1
+    if (successes >= REQUIRED_RECOVERY_SUCCESSES) {
+      entry.enabled = true
+      delete entry.recovery
+      const health = healthOf(id)
+      health.cooldownUntil = 0
+      health.consecutiveFailures = 0
+      health.lastError = null
+    } else {
+      entry.recovery = {
+        reason: target.reason,
+        lastCheckAt: now(),
+        successes,
+        ...(failure ? { lastFailure: failure } : {}),
+      }
+    }
+    await save()
+    return successes >= REQUIRED_RECOVERY_SUCCESSES
   }
 
   async function deleteProxy(id: string): Promise<RaccoonProxyPoolStatus> {
     const index = config.proxies.findIndex((p) => p.id === id)
     if (index === -1) throw new Error("未找到指定代理")
+    if (config.proxies[index].resinSlot) throw new Error("Resin 托管代理可手动停用，数量由同步管理")
     config.proxies.splice(index, 1)
+    config.accountBindings = sanitizeBindings(config.accountBindings, new Set(allEntries().map((p) => p.id)))
     healthMap.delete(id)
     await save()
     return getStatusAsync()
@@ -1003,7 +1282,9 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
   async function setAccountBinding(accountId: string, proxyIds: string[]): Promise<RaccoonProxyPoolStatus> {
     const cleanAccountId = accountId.trim()
     if (!cleanAccountId) throw new Error("账号 ID 不能为空")
-    const validIds = new Set(config.proxies.map((p) => p.id))
+    if (proxyIds.length && !(await refreshAccountsFromDisk()).some((a) => a.id === cleanAccountId))
+      throw new Error("商汤账号不存在")
+    const validIds = new Set(allEntries().map((p) => p.id))
     const cleaned = [...new Set(proxyIds.filter((id) => typeof id === "string" && validIds.has(id)))]
     if (cleaned.length === 0) {
       delete config.accountBindings[cleanAccountId]
@@ -1034,7 +1315,14 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     return false
   }
 
+  function isCurrent(id: string, accountId?: string) {
+    if (!config.proxies.some((p) => p.id === id)) return false
+    const live = accountId ? options.listAccounts?.() : undefined
+    return !live || live.some((a) => a.id === accountId)
+  }
+
   function recordSuccess(id: string, latencyMs: number, accountId?: string) {
+    if (!isCurrent(id, accountId)) return
     const ts = now()
     const h = healthOf(id)
     h.consecutiveFailures = 0
@@ -1055,6 +1343,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     message: string,
     opts: { latencyMs?: number; accountId?: string; forceCooldown?: boolean } = {},
   ): boolean {
+    if (!isCurrent(id, opts.accountId)) return false
     const ts = now()
     const h = healthOf(id)
     h.failureCount += 1
@@ -1091,6 +1380,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     const entry = config.proxies.find((p) => p.id === id)
     if (!entry) throw new Error("未找到指定代理")
     const parsed = parseProxyUrl(entry.url)
+    if (egressProbeUrl) healthOf(id).egressIp = null
     const startedAt = now()
     try {
       const response = await transport(
@@ -1105,14 +1395,15 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
       )
       await response.body?.cancel().catch(() => {})
       const latencyMs = Math.max(0, now() - startedAt)
-      if (response.status === 407 || response.status >= 500) {
+      if (!config.proxies.includes(entry)) throw new Error("代理配置已变化，请重新测试")
+      if (response.status < 200 || response.status >= 400) {
         const msg =
           response.status === 407 ? "代理认证失败（HTTP 407）" : `代理探测返回异常状态（HTTP ${response.status}）`
         recordFailure(id, msg, { latencyMs, forceCooldown: true })
         return { id, ok: false, status: response.status, latencyMs, error: msg }
       }
       recordSuccess(id, latencyMs)
-      let egressIp: string | null = healthOf(id).egressIp
+      let egressIp: string | null = null
       if (egressProbeUrl) {
         try {
           const egressResponse = await transport(
@@ -1126,7 +1417,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
             },
           )
           const body = await egressResponse.text()
-          if (egressResponse.status >= 200 && egressResponse.status < 300) {
+          if (config.proxies.includes(entry) && egressResponse.status >= 200 && egressResponse.status < 300) {
             egressIp = parseEgressIp(body)
             healthOf(id).egressIp = egressIp
             scheduleSave()
@@ -1141,23 +1432,27 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     } catch (error) {
       const latencyMs = Math.max(0, now() - startedAt)
       const msg = errorMessage(error)
-      recordFailure(id, msg, { latencyMs, forceCooldown: true })
+      if (config.proxies.includes(entry)) recordFailure(id, msg, { latencyMs, forceCooldown: true })
       return { id, ok: false, latencyMs, error: msg }
     }
   }
 
-  async function testAllProxies() {
+  async function testAllProxies(test: (id: string, index: number) => Promise<ProxyLinkTest> = testProxy) {
     const targets = config.proxies.filter((p) => p.enabled)
-    const results: Array<{ id: string; ok: boolean; status?: number; latencyMs: number; error?: string }> = []
-    const concurrency = 4
+    const results: ProxyLinkTest[] = []
     let cursor = 0
     async function worker() {
       while (cursor < targets.length) {
         const index = cursor++
-        results[index] = await testProxy(targets[index].id)
+        const { id } = targets[index]
+        try {
+          results[index] = await test(id, index)
+        } catch (error) {
+          results[index] = { id, ok: false, latencyMs: 0, error: errorMessage(error) }
+        }
       }
     }
-    await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, () => worker()))
+    await Promise.all(Array.from({ length: Math.min(4, targets.length) }, worker))
     return results
   }
 
@@ -1223,6 +1518,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     let lastError: unknown
     for (let i = 0; i < attempts; i += 1) {
       const entry = candidates[i]
+      if (!config.proxies.includes(entry)) continue
       let parsed: ParsedProxyUrl
       try {
         parsed = parseProxyUrl(entry.url)
@@ -1234,10 +1530,12 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
       const startedAt = now()
       try {
         const response = await transport(input, init, parsed)
+        if (!config.proxies.includes(entry) && response.status !== 407) return response
         const latencyMs = Math.max(0, now() - startedAt)
         if (response.status === 407) {
           await response.body?.cancel().catch(() => {})
-          recordFailure(entry.id, "代理认证失败（HTTP 407）", { latencyMs, accountId, forceCooldown: true })
+          if (config.proxies.includes(entry))
+            recordFailure(entry.id, "代理认证失败（HTTP 407）", { latencyMs, accountId, forceCooldown: true })
           lastError = new Error("代理认证失败（HTTP 407）")
           continue
         }
@@ -1247,12 +1545,14 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
         if (response.status < 500) {
           const accountHealthy = response.status !== 429 && response.status !== 401 && response.status !== 403
           recordSuccess(entry.id, latencyMs, accountHealthy ? accountId : undefined)
-          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
-          options.onRaccoonSuccess?.({ accountId, url })
         }
         return response
       } catch (error) {
         if (isAbortError(error, init?.signal)) throw error
+        if (!config.proxies.includes(entry)) {
+          lastError = error
+          continue
+        }
         const msg = errorMessage(error)
         const cooled = recordFailure(entry.id, msg, {
           latencyMs: Math.max(0, now() - startedAt),
@@ -1278,6 +1578,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
       options.logger?.warn?.("[raccoon-proxy] 代理池均不可用，已回退直连")
       return baseFetch(input, init)
     }
+    if (accountId && !requestOverride.getStore()) options.onProxyUnavailable?.(accountId)
     throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "Raccoon 代理池无可用代理"))
   }
 
@@ -1287,11 +1588,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     baseFetch: typeof fetch,
     accountIdHint?: string,
   ): Promise<Response> {
-    const override =
-      requestOverride.getStore() ??
-      (forcedProxyId
-        ? { kind: "proxy" as const, proxyId: forcedProxyId, accountId: undefined, suppressAccountDisable: true }
-        : undefined)
+    const override = requestOverride.getStore()
     if (override?.kind === "direct") return baseFetch(input, init)
     if (!config.enabled && override?.kind !== "proxy") return baseFetch(input, init)
 
@@ -1301,7 +1598,12 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
       return fetchFromCandidates(input, init, baseFetch, override.accountId, [entry], false, 1)
     }
 
-    let accountId = accountIdHint
+    let accountId = accountIdHint ?? accountScope.getStore()?.accountId ?? options.currentAccountId?.()
+    if (accountId) {
+      const live = options.listAccounts?.()
+      if (live) cachedAccounts = live
+      else if (!cachedAccounts.some((a) => a.id === accountId)) await refreshAccountsFromDisk()
+    }
     if (!accountId) {
       const token = extractBearerToken(input, init)
       if (token) {
@@ -1312,6 +1614,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     const { candidates, strictBoundUnavailable } = pickCandidatesForAccount(accountId)
     if (candidates.length === 0) {
       if (!config.fallbackDirect) {
+        if (accountId) options.onProxyUnavailable?.(accountId)
         if (strictBoundUnavailable) {
           throw new Error(`账号 ${accountId} 绑定的代理 IP 当前均不可用，且未开启自动均衡或回退直连`)
         }
@@ -1330,23 +1633,38 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
 
   function installGlobalFetchHook(): () => void {
     const handler: RaccoonFetchHandler = (input, init, baseFetch) => {
-      const doFetch = () => fetchWithPool(input, init, baseFetch)
-      const pending = balanceThrottle.handle(input, init, doFetch)
-      if (!options.onRaccoonHttp502 && !options.onRaccoonAuthRejected) return pending
-      const token = extractBearerToken(input, init)
-      if (!token) return pending
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
-      return pending.then(async (response) => {
-        const currentOverride = requestOverride.getStore()
-        if (currentOverride?.kind === "proxy" && currentOverride.suppressAccountDisable) return response
-        if (
-          (response.status === 401 || response.status === 403) &&
-          new URL(url).pathname.endsWith("/chat/completions")
-        ) {
-          options.onRaccoonAuthRejected?.(token, response.status)
-        } else if (response.status === 502) {
-          // 推理适配器可能立即换号，先等停用操作完成。
-          await Promise.resolve(options.onRaccoonHttp502?.({ accessToken: token, url })).catch(() => {})
+      // 计数必须在节流器内部，缓存命中和并发合并不能重复记一次 HTTP 失败。
+      return balanceThrottle.handle(input, init, async () => {
+        const override = requestOverride.getStore()
+        const token = extractBearerToken(input, init)
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+        const chat = new URL(url).pathname.endsWith("/chat/completions")
+        const accountId = accountScope.getStore()?.accountId ?? options.currentAccountId?.()
+        let response: Response
+        try {
+          response = await fetchWithPool(input, init, baseFetch, accountId)
+        } catch (error) {
+          if (override?.trace && chat && !isAbortError(error, init?.signal)) override.trace.transportFailed = true
+          throw error
+        }
+        if (override) {
+          if (override.trace && chat) override.trace.status = response.status
+          return response
+        }
+        const trace = accountScope.getStore()?.trace
+        if (trace && chat) trace.status = response.status
+        // 目录、IAM 等辅助请求不能代表模型或余额的可用性。
+        if (!token || (!chat && !isRaccoonBalanceRequest(input, init))) return response
+        if (response.status === 502) {
+          await Promise.resolve(options.onRaccoonHttp502?.({ accessToken: token, url, accountId })).catch(() => {})
+        } else {
+          if ((response.status === 401 || response.status === 403) && chat) {
+            options.onRaccoonAuthRejected?.(token, response.status)
+          }
+          if (response.ok && options.onRaccoonSuccess) {
+            const id = accountId ?? (await resolveAccountIdByToken(token))
+            if (id) options.onRaccoonSuccess({ accountId: id, url })
+          }
         }
         return response
       })
@@ -1356,11 +1674,12 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
 
   return {
     load,
+    resin,
     runDirect,
     runWithProxy,
-    setForcedProxy(proxyId: string | null) {
-      forcedProxyId = typeof proxyId === "string" && proxyId.trim() !== "" ? proxyId.trim() : null
-    },
+    runForAccount,
+    forgetAccount,
+    reconcileAccounts,
     listEnabledProxyUrls(): Array<{ id: string; url: string; enabled: boolean }> {
       return config.proxies.map((p) => ({ id: p.id, url: p.url, enabled: p.enabled }))
     },
@@ -1370,6 +1689,10 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     addProxy,
     importProxies,
     updateProxy,
+    disableForFailure,
+    recoveryTarget,
+    dueRecoveryIds,
+    finishRecovery,
     deleteProxy,
     setAccountBinding,
     resetHealth,

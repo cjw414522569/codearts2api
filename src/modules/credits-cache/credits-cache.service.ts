@@ -216,6 +216,7 @@ export function createCreditsCacheService(options: CreditsCacheOptions): Credits
 
       try {
         const upstream = await fetchUpstream(payload)
+        if (doc.providers[provider] !== providerEntry) return upstream
         if (!upstream || typeof upstream !== "object" || !Array.isArray(upstream.accounts)) {
           return upstream
         }
@@ -310,6 +311,7 @@ export function createCreditsCacheService(options: CreditsCacheOptions): Credits
           cachedAt: ts,
         }
       } catch (error) {
+        if (doc.providers[provider] !== providerEntry) throw error
         const errText = errorMessage(error)
         const cachedList = Object.values(providerEntry.accounts)
         const matched = requestedIds ? cachedList.filter((acc) => requestedIds.includes(acc.accountId)) : cachedList
@@ -340,18 +342,16 @@ export function createCreditsCacheService(options: CreditsCacheOptions): Credits
   }
 
   function invalidateProvider(provider?: string, deletedAccountId?: string): void {
-    if (provider) {
-      const entry = doc.providers[provider]
-      if (!entry) return
-      entry.lastAttemptAt = 0
-      entry.fullFetchedAt = 0
-      if (deletedAccountId) delete entry.accounts[deletedAccountId]
-      void save()
-      return
+    // 分离旧请求持有的快照，防止删号后迟到的响应回填缓存。
+    for (const key of inflight.keys()) {
+      if (!provider || key.startsWith(provider + "|")) inflight.delete(key)
     }
-    for (const entry of Object.values(doc.providers)) {
-      entry.lastAttemptAt = 0
-      entry.fullFetchedAt = 0
+    for (const key of provider ? [provider] : Object.keys(doc.providers)) {
+      const entry = doc.providers[key]
+      if (!entry) continue
+      const accounts = { ...entry.accounts }
+      if (deletedAccountId) delete accounts[deletedAccountId]
+      doc.providers[key] = { ...entry, accounts, lastAttemptAt: 0, fullFetchedAt: 0 }
     }
     void save()
   }

@@ -70,7 +70,11 @@ import {
   createAutoDisable502Service,
   createCredentialResolver,
 } from "../modules/auto-disable/auto-disable-502.service.ts"
-import { createRaccoonProxyPoolService } from "../modules/raccoon-proxy/raccoon-proxy.service.ts"
+import {
+  createRaccoonProxyPoolService,
+  type RaccoonProxyPoolOptions,
+} from "../modules/raccoon-proxy/raccoon-proxy.service.ts"
+import { installRaccoonAccounts } from "./raccoon-accounts.ts"
 import { installRaccoonFailover } from "./raccoon-failover.ts"
 
 /** 凭据文档名（与官方实现一致）。 */
@@ -160,7 +164,7 @@ async function waitForGatewayRelease(port) {
  *   - `handleRpc(path, request)`：把 HTTP 请求交给插件注册的 handler；
  *   - `close()`：按 cordis 生命周期回收（停刷新定时器、关子进程、关网关）。
  */
-export async function createHost() {
+export async function createHost(options: { raccoonTransport?: RaccoonProxyPoolOptions["transport"] } = {}) {
   // ⚠️ 必须在装载任何东西**之前**钉住 home：插件内部多个模块在**模块作用域**
   //    或首次调用时读 `DSH_HOME`，晚一步就会有文件落进 DSH 的目录。
   const home = pinHome()
@@ -252,7 +256,13 @@ export async function createHost() {
     disableAccount,
     logger: ctx.logger,
   })
+  let accountPool: Parameters<typeof installRaccoonAccounts>[0] | undefined
+  let raccoonAccounts: ReturnType<typeof installRaccoonAccounts>
   const raccoonProxyPool = createRaccoonProxyPoolService({
+    transport: options.raccoonTransport,
+    listAccounts: () => accountPool?.listAccountsByProvider("raccoon"),
+    currentAccountId: failover.currentAccountId,
+    onProxyUnavailable: failover.onProxyUnavailable,
     home,
     logger: ctx.logger,
     resolveCredential: credentialResolver,
@@ -270,7 +280,20 @@ export async function createHost() {
   let fiber
   try {
     fiber = await ctx.plugin(plugin)
-    failover.attachPool(ctx.get("accountPool"))
+    const pool = ctx.get("accountPool")
+    accountPool = pool
+    failover.attachPool(pool)
+    // 上游探测适配器的 refresh 是空函数。复用推理使用的过期判定（含 JWT），只续期本次要测的账号。
+    const checks = await import(new URL("./raccoon.js", import.meta.resolve("dsh-providers-hub")).href)
+    raccoonAccounts = installRaccoonAccounts(
+      pool,
+      ctx.get("raccoonAuth"),
+      raccoonProxyPool,
+      autoDisable502,
+      credentialResolver,
+      checks,
+    )
+    await raccoonAccounts.reconcile()
   } catch (error) {
     restoreRaccoonFetch()
     throw error
@@ -322,6 +345,7 @@ export async function createHost() {
     autoDisable502,
     /** Raccoon (商汤) 代理池服务（供 HTTP 管理接口复用同一实例）。 */
     raccoonProxyPool,
+    raccoonAccounts,
     /** 凭据文档路径（供 /healthz 自查）。 */
     credentialsFile: join(home, CREDENTIALS_FILENAME),
     /** 插件已注册的 HTTP 路由（`path → route`）。 */

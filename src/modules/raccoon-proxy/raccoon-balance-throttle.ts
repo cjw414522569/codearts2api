@@ -88,6 +88,7 @@ export function createRaccoonBalanceThrottle(options: RaccoonBalanceThrottleOpti
   const failureTtlMs = options.failureTtlMs ?? Math.min(ttlMs, DEFAULT_FAILURE_TTL_MS)
   const now = options.now ?? (() => Date.now())
 
+  let generation = 0
   const cache = new Map<string, CachedHttpBalance>()
   const inflight = new Map<string, Promise<CachedHttpBalance>>()
   const bypassStorage = new AsyncLocalStorage<boolean>()
@@ -125,6 +126,7 @@ export function createRaccoonBalanceThrottle(options: RaccoonBalanceThrottleOpti
       }
     }
 
+    const started = generation
     const task: Promise<CachedHttpBalance> = (async () => {
       try {
         const response = await doFetch()
@@ -138,7 +140,7 @@ export function createRaccoonBalanceThrottle(options: RaccoonBalanceThrottleOpti
           contentType,
           bodyText,
         }
-        cache.set(token, entry)
+        if (generation === started) cache.set(token, entry)
         return entry
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error)
@@ -150,7 +152,7 @@ export function createRaccoonBalanceThrottle(options: RaccoonBalanceThrottleOpti
           contentType: "application/json",
           bodyText: JSON.stringify({ code: -1, message: msg }),
         }
-        cache.set(token, entry)
+        if (generation === started) cache.set(token, entry)
         throw error
       }
     })().finally(() => {
@@ -165,6 +167,8 @@ export function createRaccoonBalanceThrottle(options: RaccoonBalanceThrottleOpti
     handle,
     runWithBypass,
     clear: () => {
+      generation++
+      inflight.clear()
       cache.clear()
     },
   }

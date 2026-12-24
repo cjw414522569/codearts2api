@@ -26,6 +26,7 @@ interface AccountPool {
     start?: string,
   ): Promise<Selection | null>
   findAccount(id: string): Entry | undefined
+  findAccountIdByCredential(provider: string, identity: string): Promise<string>
 }
 
 interface Attempt {
@@ -33,8 +34,7 @@ interface Attempt {
   skipped: Set<string>
   selected?: Selection
   authStatus?: 401 | 403
-  failure?: "refresh" | "invalid" | "502"
-  retried502: boolean
+  failure?: "refresh" | "invalid" | "502" | "proxy"
 }
 
 /**
@@ -64,6 +64,12 @@ export function installRaccoonFailover(
       throw new Error("上游账号池接口不匹配，无法为 Raccoon 自动切换账号")
     }
     pool = accountPool
+    const identify = pool.findAccountIdByCredential.bind(pool)
+    pool.findAccountIdByCredential = async (provider, token) => {
+      const selected = scope.getStore()?.selected
+      if (provider === PROVIDER && selected?.credential?.access_token === token) return selected.entry.id
+      return identify(provider, token)
+    }
     const select = pool.getAvailableAccount.bind(pool)
     pool.getAvailableAccount = async (provider, model, excluded, start) => {
       const attempt = scope.getStore()
@@ -120,9 +126,9 @@ export function installRaccoonFailover(
   async function* stream(options: GenerateOptions, open: () => AsyncIterable<StreamChunk>) {
     const skipped = new Set<string>()
     const unrefreshable: Selection[] = []
-    let retried502 = false
+    let pending502: Selection | undefined
     for (;;) {
-      const attempt: Attempt = { model: options.model, skipped, retried502 }
+      const attempt: Attempt = { model: options.model, skipped }
       const iterator = open()[Symbol.asyncIterator]()
       let first: IteratorResult<StreamChunk>
       try {
@@ -145,9 +151,14 @@ export function installRaccoonFailover(
           // 临时续期失败仅对本次请求排除。
         } else if (attempt.failure === "invalid") {
           await disableExpired(selected)
-        } else if (attempt.failure === "502" && !retried502) {
-          retried502 = true
-        } else {
+        } else if (attempt.failure === "502") {
+          if (pending502) {
+            // 同一请求在两个账号上都失败，不能归因到单个账号。
+            autoDisable502.pauseRaccoon()
+            throw error
+          }
+          pending502 = selected
+        } else if (attempt.failure !== "proxy") {
           throw error
         }
         skipped.add(selected.entry.id)
@@ -158,6 +169,19 @@ export function installRaccoonFailover(
       }
       if (first.done) return
       if (attempt.selected) autoDisable502.resetAccountCounter(attempt.selected.entry.id)
+      // 备用账号已经开始输出才确认首号的 502，避免上游故障逐次耗尽整池。
+      if (
+        pending502 &&
+        attempt.selected &&
+        pending502.entry.id !== attempt.selected.entry.id &&
+        (await stillCurrent(pending502).catch(() => false))
+      ) {
+        await autoDisable502.disableAccountOn502({
+          accountId: pending502.entry.id,
+          provider: PROVIDER,
+          reason: "对话返回 HTTP 502，换号成功",
+        })
+      }
       for (const account of unrefreshable) await disableExpired(account)
       let step: IteratorResult<StreamChunk> = first
       try {
@@ -198,27 +222,33 @@ export function installRaccoonFailover(
     if (attempt?.selected?.credential?.access_token === token) attempt.authStatus = status
   }
 
-  async function onHttp502(info: { accessToken: string; url: string }) {
+  function onProxyUnavailable(accountId: string) {
     const attempt = scope.getStore()
-    if (
-      attempt?.selected?.credential?.access_token === info.accessToken &&
-      new URL(info.url).pathname.endsWith("/chat/completions")
-    ) {
-      // 备用账号也返回 502 时可能是上游整体故障，一次请求不能停掉整池。
-      if (attempt.retried502) return
-      attempt.failure = "502"
-      // 已知真实选号时按 ID 处理，避免多个条目共用令牌时误停另一个账号。
-      if (await stillCurrent(attempt.selected)) {
-        await autoDisable502.disableAccountOn502({
-          accountId: attempt.selected.entry.id,
-          provider: PROVIDER,
-          reason: "对话请求返回 HTTP 502",
-        })
-      }
-      return
-    }
-    await autoDisable502.disableRaccoonByTokenOn502(info)
+    if (attempt?.selected?.entry.id === accountId) attempt.failure = "proxy"
   }
 
-  return { attachPool, onHttp502, onAuthRejected }
+  async function onHttp502(info: { accessToken: string; url: string; accountId?: string }) {
+    const attempt = scope.getStore()
+    if (attempt?.selected && new URL(info.url).pathname.endsWith("/chat/completions")) {
+      if (attempt.selected.credential.access_token === info.accessToken) attempt.failure = "502"
+      return
+    }
+    if (info.accountId) {
+      await autoDisable502.disableAccountOn502({
+        accountId: info.accountId,
+        provider: PROVIDER,
+        reason: "上游返回 HTTP 502",
+      })
+    } else {
+      await autoDisable502.disableRaccoonByTokenOn502(info)
+    }
+  }
+
+  return {
+    attachPool,
+    onHttp502,
+    onAuthRejected,
+    onProxyUnavailable,
+    currentAccountId: () => scope.getStore()?.selected?.entry.id,
+  }
 }

@@ -168,3 +168,54 @@ test("支持配置连续 502 阈值与关闭开关", async (t) => {
   assert.equal(await off.disableAccountOn502({ accountId: "acc-t", reason: "HTTP 502" }), false)
   assert.deepEqual(disabledIds, [])
 })
+
+test("余额 502 的重复读取和并发合并只算一次实际网络失败", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "c2a-balance-count-"))
+  t.onTestFinished(() => rmSync(home, { recursive: true, force: true }))
+  const original = globalThis.fetch
+  let network = 0
+  let failures = 0
+  globalThis.fetch = async () => {
+    network++
+    return new Response("Bad Gateway", { status: 502 })
+  }
+  const pool = createRaccoonProxyPoolService({ home, onRaccoonHttp502: () => failures++ })
+  const restore = pool.installGlobalFetchHook()
+  t.onTestFinished(() => {
+    restore()
+    globalThis.fetch = original
+  })
+  const request = () =>
+    fetch("https://xiaohuanxiong.com/api/web/points/v1/balance", { headers: { authorization: "Bearer a" } })
+  await Promise.all([request(), request()])
+  await request()
+  assert.deepEqual([network, failures], [1, 1])
+  await pool.runWithBalanceBypass(request)
+  assert.deepEqual([network, failures], [2, 2])
+})
+
+test("多个账号先后返回 502 时暂停停用，无法区分的令牌和最后一个账号都受保护", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "c2a-502-protection-"))
+  t.onTestFinished(() => rmSync(home, { recursive: true, force: true }))
+  mkdirSync(join(home, "jet-hub"))
+  const file = join(home, "jet-hub", "state.json")
+  const accounts = ["a", "b", "c"].map((id) => ({ id, provider: "raccoon", enabled: true, credentialRef: id }))
+  writeFileSync(file, JSON.stringify({ accounts }))
+  const disabled: string[] = []
+  const create = () =>
+    createAutoDisable502Service({
+      home,
+      disableAccount: async (id) => {
+        disabled.push(id)
+      },
+      resolveCredential: async () => JSON.stringify({ access_token: "same" }),
+    })
+  const service = create()
+  assert.equal(await service.disableRaccoonByTokenOn502({ accessToken: "same" }), false)
+  const hit = (accountId: string) => ({ accountId, provider: "raccoon", reason: "HTTP 502" })
+  for (const id of ["a", "b", "c", "b", "c"]) await service.disableAccountOn502(hit(id))
+  assert.deepEqual(disabled, ["a"])
+  writeFileSync(file, JSON.stringify({ accounts: accounts.slice(1, 2) }))
+  assert.equal(await create().disableAccountOn502(hit("b")), false)
+  assert.deepEqual(disabled, ["a"])
+})

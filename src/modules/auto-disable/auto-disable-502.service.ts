@@ -69,6 +69,7 @@ export interface AutoDisable502Service {
   disableAccountOn502(info: { accountId: string; provider?: string; reason: string }): Promise<boolean>
   disableRaccoonByTokenOn502(info: { accessToken: string; url?: string; reason?: string }): Promise<boolean>
   resetAccountCounter(accountId: string): void
+  pauseRaccoon(): void
 }
 
 export function createAutoDisable502Service(options: AutoDisable502Options): AutoDisable502Service {
@@ -77,6 +78,16 @@ export function createAutoDisable502Service(options: AutoDisable502Options): Aut
   const threshold = Math.max(1, options.threshold ?? resolveAutoDisable502Threshold())
   const inflight = new Set<string>()
   const consecutive502 = new Map<string, number>()
+  const raccoonFailures = new Map<string, number>()
+  let pausedUntil = 0
+
+  function pauseRaccoon() {
+    if (!enabled || Date.now() < pausedUntil) return
+    pausedUntil = Date.now() + 60_000
+    for (const id of raccoonFailures.keys()) consecutive502.delete(id)
+    raccoonFailures.clear()
+    options.logger?.warn?.("[auto-disable] 多个商汤账号返回 502，暂停商汤账号的 502 自动停用 60 秒")
+  }
 
   async function listAccountsFromState(): Promise<any[]> {
     const state = await readJson(stateFile)
@@ -88,12 +99,26 @@ export function createAutoDisable502Service(options: AutoDisable502Options): Aut
 
   function resetAccountCounter(accountId: string): void {
     consecutive502.delete(accountId.trim())
+    raccoonFailures.delete(accountId.trim())
   }
 
   async function disableAccountOn502(info: { accountId: string; provider?: string; reason: string }): Promise<boolean> {
     if (!enabled) return false
     const accountId = info.accountId.trim()
     if (!accountId || inflight.has(accountId)) return false
+    if (info.provider === "raccoon") {
+      const now = Date.now()
+      if (now < pausedUntil) return false
+      raccoonFailures.set(accountId, now)
+      // 后台余额查询和手动测试也可能同时收到同一场上游故障。
+      for (const [other, at] of raccoonFailures) {
+        if (now - at >= 60_000) raccoonFailures.delete(other)
+        else if (other !== accountId) {
+          pauseRaccoon()
+          return false
+        }
+      }
+    }
     const count = (consecutive502.get(accountId) ?? 0) + 1
     consecutive502.set(accountId, count)
     if (count < threshold) {
@@ -106,6 +131,16 @@ export function createAutoDisable502Service(options: AutoDisable502Options): Aut
     try {
       const accounts = await listAccountsFromState()
       const hit = accounts.find((a) => a && a.id === accountId)
+      if (!consecutive502.has(accountId)) return false
+      if (
+        info.provider === "raccoon" &&
+        (Date.now() < pausedUntil ||
+          hit?.provider !== "raccoon" ||
+          !accounts.some((a) => a?.provider === "raccoon" && a.id !== accountId && a.enabled !== false))
+      ) {
+        // 单个 502 无法判定全站健康，保留最后一个账号。
+        return false
+      }
       if (hit && hit.enabled === false) {
         consecutive502.delete(accountId)
         return false
@@ -136,6 +171,7 @@ export function createAutoDisable502Service(options: AutoDisable502Options): Aut
       const raccoonEnabled = accounts.filter(
         (a) => a && a.provider === "raccoon" && a.enabled !== false && typeof a.credentialRef === "string",
       )
+      let accountId: string | undefined
       for (const acc of raccoonEnabled) {
         let rawValue: string | undefined
         try {
@@ -147,14 +183,15 @@ export function createAutoDisable502Service(options: AutoDisable502Options): Aut
         try {
           const parsed = JSON.parse(rawValue)
           if (parsed && typeof parsed.access_token === "string" && parsed.access_token === token) {
-            const reason = info.reason || (info.url ? `上游返回 HTTP 502（${info.url}）` : "上游返回 HTTP 502")
-            return await disableAccountOn502({ accountId: acc.id, provider: "raccoon", reason })
+            if (accountId) return false
+            accountId = acc.id
           }
         } catch {
           continue
         }
       }
-      return false
+      if (!accountId) return false
+      return await disableAccountOn502({ accountId, provider: "raccoon", reason: info.reason || "上游返回 HTTP 502" })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       options.logger?.warn?.(`[auto-disable] 反查 Raccoon 502 账号失败：${msg}`)
@@ -166,6 +203,7 @@ export function createAutoDisable502Service(options: AutoDisable502Options): Aut
     disableAccountOn502,
     disableRaccoonByTokenOn502,
     resetAccountCounter,
+    pauseRaccoon,
   }
 }
 

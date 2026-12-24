@@ -10,6 +10,14 @@ export interface AssignedAccountRef {
 }
 
 export interface RaccoonProxyView {
+  resinSlot?: number
+  recovery?: {
+    reason: string
+    lastCheckAt: number
+    nextCheckAt: number | null
+    successes: number
+    lastFailure?: string
+  }
   id: string
   url: string
   name: string
@@ -41,11 +49,14 @@ export interface RaccoonAccountBindingView {
 }
 
 export interface RaccoonProxyPoolStatus {
+  resin?: ResinStatus
   enabled: boolean
   strategy: ProxyStrategy
   fallbackDirect: boolean
   rebalanceOnFailure: boolean
   cooldownMs: number
+  autoRecoveryEnabled: boolean
+  recoveryIntervalMs: number
   summary: {
     total: number
     enabled: number
@@ -55,7 +66,40 @@ export interface RaccoonProxyPoolStatus {
   accounts?: RaccoonAccountBindingView[]
 }
 
+interface ResinSettings {
+  apiUrl: string
+  platform: string
+  prefix: string
+  intervalSeconds: number
+  proxyUrl: string
+  useAdminToken: boolean
+}
+
+export interface ResinStatus extends ResinSettings {
+  enabled: boolean
+  platformId: string
+  hasProxyToken: boolean
+  snapshot: { routableNodeCount: number; egressIpCount: number; generatedAt: string }
+  syncedAt: number
+  nextSyncAt: number | null
+  error?: string
+}
+
+export function configureResin(
+  input: Partial<ResinSettings> & { enabled: boolean; adminToken?: string; proxyToken?: string },
+): Promise<RaccoonProxyPoolStatus> {
+  return request("/resin", { method: "PUT", body: JSON.stringify(input) })
+}
+
+export function syncResin(): Promise<RaccoonProxyPoolStatus> {
+  return request("/resin/sync", { method: "POST" })
+}
+
 export interface ProxyTestResult {
+  recovered?: boolean
+  connected: boolean
+  accountTest?: AccountTest
+  egressIp?: string
   id: string
   ok: boolean
   status?: number
@@ -91,6 +135,8 @@ export function updateRaccoonProxySettings(patch: {
   fallbackDirect?: boolean
   rebalanceOnFailure?: boolean
   cooldownMs?: number
+  autoRecoveryEnabled?: boolean
+  recoveryIntervalMs?: number
 }): Promise<RaccoonProxyPoolStatus> {
   return request<RaccoonProxyPoolStatus>("/settings", {
     method: "PATCH",
@@ -175,12 +221,17 @@ export function cancelRaccoonLogin(accountId: string): Promise<{
   })
 }
 
-export interface RaccoonAccountRetestResult {
+export interface AccountTest {
+  nickname?: string
+  confirmation?: { ok: boolean; modelId?: string; message?: string }
   accountId: string
   proxyId: string
   direct: { ok: boolean; modelId?: string; message?: string }
   proxied?: { ok: boolean; modelId?: string; message?: string }
   proxyDisabled: boolean
+}
+
+export interface RaccoonAccountRetestResult extends AccountTest {
   status: RaccoonProxyPoolStatus
 }
 

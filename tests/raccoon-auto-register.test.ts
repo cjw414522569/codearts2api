@@ -160,6 +160,11 @@ test("注入脚本包含自动接码关键环节，且仅在启用并配置时�
   assert.match(script, /#doLogin|doLogin/)
   assert.match(script, /\/poll/)
   assert.match(script, /\/release/)
+  // 号码触发阿里云天级流控时释放并换号重试
+  assert.match(script, /BUSINESS_LIMIT_CONTROL/)
+  assert.match(script, /触发号码天级流控/)
+  assert.match(script, /释放并换号重试/)
+  assert.match(script, /__c2aAutoRegisterClickSeq/)
   // 短信等待超时为 120 秒，超时后释放号码
   assert.match(script, /Date\.now\(\) \+ 120 \* 1000/)
   assert.match(script, /120 秒内未收到验证码，已释放号码/)

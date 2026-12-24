@@ -73,7 +73,7 @@ export async function startTestApp(options = {}) {
   const { createHost } = await import("../src/host/host.ts")
   const { createHttpServer } = await import("../src/server.ts")
 
-  const host = await createHost()
+  const host = await createHost({ raccoonTransport: options.raccoonTransport })
   const server = await createHttpServer(host, {
     logger: console,
     proxyGateway: options.proxyGateway !== false,

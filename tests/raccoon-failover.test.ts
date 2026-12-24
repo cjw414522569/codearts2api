@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test, vi, type TestContext } from "vite-plus/test"
 
+import type { RaccoonProxyPoolOptions } from "../src/modules/raccoon-proxy/raccoon-proxy.service"
 import { rpc, startTestApp } from "./helpers"
 
 function success() {
@@ -15,6 +16,7 @@ async function setup(
   credentials: object[],
   respond: (token: string) => Response | Promise<Response>,
   threshold: number | false = 1,
+  raccoonTransport?: RaccoonProxyPoolOptions["transport"],
 ) {
   vi.stubEnv("CODEARTS2API_AUTO_DISABLE_502_THRESHOLD", String(threshold || 1))
   vi.stubEnv("CODEARTS2API_AUTO_DISABLE_502_ENABLED", threshold === false ? "0" : "1")
@@ -41,7 +43,7 @@ async function setup(
   t.onTestFinished(() => {
     globalThis.fetch = original
   })
-  const app = await startTestApp()
+  const app = await startTestApp({ raccoonTransport })
   t.onTestFinished(() => app.close())
   const accounts = credentials.map((_, i) => ({
     id: `raccoon-${i}`,
@@ -79,7 +81,22 @@ async function setup(
     // 账号列表会把限流中的账号移到末尾，按导入 ID 检查状态。
     return accounts.map(({ id }) => value.accounts.find((a) => a.id === id)?.enabled)
   }
-  return { calls, chat, enabled, app }
+  const pool = app.host.raccoonProxyPool
+  async function addProxy(port: number, accountId?: string) {
+    const { entry } = await pool.addProxy({ url: `http://127.0.0.1:${port}` })
+    if (accountId) await pool.setAccountBinding(accountId, [entry.id])
+    return entry.id
+  }
+  async function testProxy(path: string) {
+    const response = await fetch(`${app.origin}/admin/raccoon-proxy/api/proxies/${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${app.adminKey}` },
+    })
+    const data = await response.json()
+    assert.equal(response.status, 200, JSON.stringify(data))
+    return data
+  }
+  return { calls, chat, enabled, app, pool, addProxy, testProxy }
 }
 
 const stale = { access_token: "stale", refresh_token: "refresh-stale", expires_at: "1" }
@@ -181,10 +198,12 @@ test("Raccoon 上游连续返回 502 时限制尝试次数，不连带停用整�
     [{ access_token: "bad" }, good, { access_token: "spare" }],
     () => new Response("bad gateway", { status: 502 }),
   )
-  const result = await chat()
-  assert.notEqual(result.status, 200)
-  assert.deepEqual(calls, ["bad", "good"])
-  assert.deepEqual(await enabled(), [false, true, true])
+  for (let i = 0; i < 3; i++) {
+    const result = await chat()
+    assert.notEqual(result.status, 200)
+    assert.deepEqual(calls.splice(0), ["bad", "good"])
+    assert.deepEqual(await enabled(), [true, true, true])
+  }
 })
 
 test("Raccoon 限流仍交给上游换号，账号保持启用", async (t) => {
@@ -310,4 +329,321 @@ test("Raccoon 共用令牌的账号返回 502 时只停用实际选中的账号"
   assert.match((await chat()).body, /pong/)
   assert.deepEqual(calls, ["same", "good"])
   assert.deepEqual(await enabled(), [true, false, true])
+})
+
+test("首号绑定代理断开且未允许均衡或直连时，当前请求和冷却期间均能换号", async (t) => {
+  const ports: number[] = []
+  const { addProxy, pool, chat, enabled, calls } = await setup(
+    t,
+    [{ access_token: "first" }, good],
+    () => success(),
+    1,
+    async (input, _init, proxy) => {
+      if (!String(input).endsWith("/chat/completions")) return Response.json({})
+      ports.push(proxy.port)
+      if (proxy.port === 9121) throw new Error("ECONNREFUSED")
+      return success()
+    },
+  )
+  await addProxy(9121, "raccoon-0")
+  await addProxy(9122, "raccoon-1")
+  await pool.updateSettings({ enabled: true, rebalanceOnFailure: false, fallbackDirect: false })
+  assert.match((await chat()).body, /pong/)
+  assert.match((await chat(true)).body, /pong/)
+  assert.deepEqual(ports, [9121, 9122, 9122])
+  assert.deepEqual(calls, [])
+  assert.deepEqual(await enabled(), [true, true])
+})
+
+test("同令牌账号的续期、IAM 确认和对话均按实际选中的账号绑定代理", async (t) => {
+  const ports: number[] = []
+  const renewed = "test." + Buffer.from(JSON.stringify({ iss: "test/iam" })).toString("base64url") + ".fake"
+  const { addProxy, pool, chat, app, calls } = await setup(
+    t,
+    [{ access_token: "stale" }, stale],
+    () => success(),
+    1,
+    async (input, _init, proxy) => {
+      const url = String(input)
+      if (url.endsWith("/refresh")) {
+        ports.push(proxy.port)
+        return Response.json({ code: 0, data: { access_token: renewed } })
+      }
+      if (url.endsWith("/iam/confirm")) {
+        ports.push(proxy.port)
+        return Response.json({ code: 0 })
+      }
+      if (url.endsWith("/chat/completions")) {
+        ports.push(proxy.port)
+        return success()
+      }
+      return Response.json({})
+    },
+  )
+  await addProxy(9121, "raccoon-0")
+  await addProxy(9122, "raccoon-1")
+  await pool.updateSettings({ enabled: true, rebalanceOnFailure: false, fallbackDirect: false })
+  await app.host.ctx.get("accountPool").updateModelRateLimit("raccoon-0", "sn-glm-5-3", Date.now() + 60_000)
+  assert.match((await chat()).body, /pong/)
+  assert.deepEqual(ports, [9122, 9122, 9122])
+  assert.deepEqual(calls, [])
+})
+
+test("单个代理测试先直连续期，再用相同模型通过指定代理完成重测", async (t) => {
+  const order: string[] = []
+  const { addProxy, testProxy, enabled } = await setup(
+    t,
+    [stale, good],
+    (token) => {
+      order.push(token)
+      return token === "refresh-stale" ? Response.json({ code: 0, data: { access_token: "renewed" } }) : success()
+    },
+    1,
+    async (input, init) => {
+      if (init?.method === "HEAD") {
+        order.push("HEAD")
+        return new Response(null)
+      }
+      if (String(input).endsWith("/chat/completions")) {
+        order.push(new Headers(init?.headers).get("authorization")!)
+        return success()
+      }
+      throw new Error("意外请求")
+    },
+  )
+  const id = await addProxy(9121, "raccoon-0")
+  const { result } = await testProxy(id + "/test")
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.accountTest.accountId, "raccoon-0")
+  assert.equal(result.accountTest.direct.modelId, result.accountTest.proxied.modelId)
+  assert.deepEqual(order, ["HEAD", "refresh-stale", "renewed", "Bearer renewed"])
+  assert.deepEqual(await enabled(), [true, true])
+})
+
+test("全部测试区分代理不可达、限流和直连复核后确认的出口失败", async (t) => {
+  const { addProxy, testProxy, enabled, calls } = await setup(
+    t,
+    [good],
+    () => success(),
+    1,
+    async (_input, init, proxy) => {
+      if (init?.method === "HEAD") return new Response(null, { status: proxy.port === 9121 ? 403 : 200 })
+      if (proxy.port === 9122) return new Response("busy", { status: 429 })
+      if (proxy.port === 9123) return new Response("bad gateway", { status: 502 })
+      return success()
+    },
+  )
+  for (const port of [9121, 9122, 9123, 9124]) await addProxy(port)
+  const { results, status } = await testProxy("test-all")
+  assert.deepEqual(
+    results.map((r) => [r.connected, r.ok, r.accountTest?.proxyDisabled]),
+    [
+      [false, false, undefined],
+      [true, false, false],
+      [true, false, true],
+      [true, true, false],
+    ],
+  )
+  assert.deepEqual(
+    status.proxies.map((p) => p.enabled),
+    [true, true, false, true],
+  )
+  assert.deepEqual(calls, ["good", "good"])
+  assert.deepEqual(await enabled(), [true])
+})
+
+test("代理测试不借用明确绑定其他代理的账号，直连失效时可选择下一账号", async (t) => {
+  const { addProxy, testProxy, calls } = await setup(
+    t,
+    [{ access_token: "bad" }, good],
+    (token) => (token === "bad" ? new Response(null, { status: 502 }) : success()),
+    1,
+    async (_input, init) => (init?.method === "HEAD" ? new Response(null) : success()),
+  )
+  const id = await addProxy(9121)
+  assert.equal((await testProxy(id + "/test")).result.accountTest.accountId, "raccoon-1")
+  assert.deepEqual(calls.splice(0), ["bad", "good"])
+  await addProxy(9122, "raccoon-0")
+  await addProxy(9123, "raccoon-1")
+  const { result } = await testProxy(id + "/test")
+  assert.equal(result.connected, true)
+  assert.equal(result.ok, false)
+  assert.equal(result.accountTest, undefined)
+  assert.deepEqual(calls, [])
+})
+
+test("账号重测期间直连也发生 502，保留代理和账号", async (t) => {
+  let n = 0
+  const { addProxy, testProxy, enabled } = await setup(
+    t,
+    [good, { access_token: "spare" }],
+    () => (++n === 1 ? success() : new Response(null, { status: 502 })),
+    1,
+    async () => new Response(null, { status: 502 }),
+  )
+  const id = await addProxy(9121)
+  const result = await testProxy(id + "/accounts/raccoon-0/retest")
+  assert.equal(result.direct.ok, true)
+  assert.equal(result.confirmation.ok, false)
+  assert.equal(result.proxyDisabled, false)
+  assert.deepEqual(await enabled(), [true, true])
+})
+
+test("账号测试的一次 502 只累计一次，RPC 未提供 provider 时仍按商汤账号处理", async (t) => {
+  const { app, enabled, calls } = await setup(
+    t,
+    [good, { access_token: "spare" }],
+    () => new Response("bad gateway", { status: 502 }),
+    2,
+  )
+  const probe = () => rpc(app.origin, "account.test", { accountId: "raccoon-0", modelId: "sn-glm-5-3" })
+  assert.equal((await probe()).value.ok, false)
+  assert.deepEqual(await enabled(), [true, true])
+  assert.equal((await probe()).value.ok, false)
+  assert.deepEqual(await enabled(), [false, true])
+  assert.deepEqual(calls, ["good", "good"])
+})
+
+test("重测期间删除账号，迟到的代理错误不会停用代理或恢复绑定", async (t) => {
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const { app, addProxy, testProxy } = await setup(
+    t,
+    [good],
+    () => success(),
+    1,
+    async () => {
+      entered.resolve()
+      await release.promise
+      throw new Error("connection lost")
+    },
+  )
+  const id = await addProxy(9121, "raccoon-0")
+  const pending = testProxy(id + "/accounts/raccoon-0/retest")
+  await entered.promise
+  assert.equal((await rpc(app.origin, "account.delete", { accountId: "raccoon-0" })).ok, true)
+  release.resolve()
+  const result = await pending
+  assert.equal(result.proxyDisabled, false)
+  assert.equal(result.status.proxies[0].enabled, true)
+  assert.deepEqual(result.status.accounts, [])
+})
+
+test("另一个登录会话指定的代理不影响普通 API 请求", async (t) => {
+  const ports: number[] = []
+  const { addProxy, pool, chat } = await setup(
+    t,
+    [good],
+    () => success(),
+    1,
+    async (input, _init, proxy) => {
+      if (String(input).endsWith("/chat/completions") || String(input).endsWith("/session")) ports.push(proxy.port)
+      return success()
+    },
+  )
+  await addProxy(9121, "raccoon-0")
+  const other = await addProxy(9122)
+  await pool.updateSettings({ enabled: true, rebalanceOnFailure: false, fallbackDirect: false })
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const background = pool.runWithProxy(other, undefined, async () => {
+    started.resolve()
+    await release.promise
+    return fetch("https://xiaohuanxiong.com/session")
+  })
+  await started.promise
+  const result = await chat()
+  release.resolve()
+  await background
+  assert.match(result.body, /pong/)
+  assert.deepEqual(ports, [9121, 9122])
+})
+
+test("账号卡片重测遇到 401 时复用原账号续期并再次测试", async (t) => {
+  const { app, calls } = await setup(t, [{ access_token: "unconfirmed", refresh_token: "refresh-old" }], (token) => {
+    if (token === "unconfirmed") return new Response(null, { status: 401 })
+    if (token === "refresh-old") return Response.json({ code: 0, data: { access_token: "renewed" } })
+    return success()
+  })
+  const result = await rpc(app.origin, "account.test", { accountId: "raccoon-0", modelId: "sn-glm-5-3" })
+  assert.equal(result.value.ok, true, JSON.stringify(result))
+  assert.equal(calls.filter((token) => token === "refresh-old").length, 1)
+  assert.equal(calls.at(-1), "renewed")
+})
+
+test("故障停用后立即检测恢复，只有两次连续通过才能重新分配给原账号", async (t) => {
+  let link = 200
+  let direct = 200
+  let upstream = 502
+  let proxyRequests = 0
+  const { app, pool, addProxy, testProxy, enabled, chat, calls } = await setup(
+    t,
+    [good],
+    () => (direct === 200 ? success() : new Response(null, { status: direct })),
+    1,
+    async (input, init) => {
+      if (init?.method === "HEAD") return new Response(null, { status: link })
+      if (String(input).endsWith("/chat/completions")) {
+        proxyRequests++
+        return upstream === 200 ? success() : new Response(null, { status: upstream })
+      }
+      return Response.json({})
+    },
+  )
+  const id = await addProxy(9210, "raccoon-0")
+  const settings = await fetch(app.origin + "/admin/raccoon-proxy/api/settings", {
+    method: "PATCH",
+    headers: { authorization: "Bearer " + app.adminKey, "content-type": "application/json" },
+    body: JSON.stringify({
+      enabled: true,
+      autoRecoveryEnabled: true,
+      recoveryIntervalMs: 120000,
+      fallbackDirect: false,
+    }),
+  })
+  assert.equal((await settings.json()).recoveryIntervalMs, 120000)
+  const first = await testProxy(id + "/test")
+  const disabled = first.status.proxies[0]
+  assert.equal(first.result.accountTest.proxyDisabled, true)
+  assert.equal(disabled.enabled, false)
+  assert.match(disabled.recovery.reason, /HTTP 502/)
+  assert.equal(disabled.recovery.nextCheckAt - disabled.recovery.lastCheckAt, 120000)
+  assert.equal((await testProxy("test-all")).results.length, 0)
+  upstream = 200
+  const check = () => testProxy(id + "/test")
+  const once = await check()
+  assert.equal(once.result.recovered, false)
+  assert.equal(once.status.proxies[0].recovery.successes, 1)
+  assert.equal(once.status.accounts[0].mode, "unavailable")
+  const attempted = proxyRequests
+  calls.length = 0
+  link = 403
+  const blocked = await check()
+  assert.equal(blocked.status.proxies[0].recovery.successes, 0)
+  assert.match(blocked.status.proxies[0].recovery.lastFailure, /连通/)
+  assert.deepEqual(calls, [])
+  assert.equal(proxyRequests, attempted)
+  link = 200
+  direct = 502
+  assert.match((await check()).status.proxies[0].recovery.lastFailure, /直连/)
+  assert.equal(proxyRequests, attempted)
+  direct = 200
+  upstream = 429
+  assert.match((await check()).status.proxies[0].recovery.lastFailure, /代理下/)
+  upstream = 200
+  assert.equal((await check()).status.proxies[0].recovery.successes, 1)
+  const twice = await check()
+  assert.equal(twice.result.recovered, true)
+  assert.equal(twice.status.proxies[0].enabled, true)
+  assert.equal(twice.status.proxies[0].recovery, undefined)
+  assert.equal(twice.status.accounts[0].effectiveProxyId, id)
+  assert.deepEqual(await enabled(), [true])
+  assert.match((await chat()).body, /pong/)
+  await pool.updateProxy(id, { enabled: false })
+  for (let i = 0; i < 2; i++) {
+    const manual = await check()
+    assert.equal(manual.result.ok, true)
+    assert.equal(manual.status.proxies[0].enabled, false)
+    assert.equal(manual.status.proxies[0].recovery, undefined)
+  }
 })
