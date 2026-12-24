@@ -14,6 +14,8 @@ node_modules
 openai-gateway/
 jet-hub/
 attachments/
+# 账号导出 / 备份用的凭据目录（含明文 accessToken、refreshToken、secret_access_key）
+/auths/
 # 管理后台的登录密钥：拿到它就能进后台、导出全部账号、明文取回网关 Key
 admin-key
 admin-key.*.tmp

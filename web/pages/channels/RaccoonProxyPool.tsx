@@ -11,6 +11,7 @@ import {
   deleteRaccoonProxy,
   getRaccoonProxyPool,
   importRaccoonProxies,
+  retestRaccoonAccountOnProxy,
   resetRaccoonProxyHealth,
   setRaccoonAccountBinding,
   testAllRaccoonProxies,
@@ -59,6 +60,7 @@ export function RaccoonProxyPool() {
   const [busy, setBusy] = useState(false)
   const [testingId, setTestingId] = useState<string | null>(null)
   const [testingAll, setTestingAll] = useState(false)
+  const [retestingKey, setRetestingKey] = useState<string | null>(null)
   const [mode, setMode] = useState<"single" | "batch">("single")
   const [newUrl, setNewUrl] = useState("")
   const [newName, setNewName] = useState("")
@@ -266,6 +268,33 @@ export function RaccoonProxyPool() {
       setNotice({ tone: "error", text: err?.message ?? String(err) })
     } finally {
       setTestingAll(false)
+    }
+  }
+
+  async function onRetestAccount(proxyId: string, accountId: string, nickname: string) {
+    const key = `${proxyId}:${accountId}`
+    setRetestingKey(key)
+    setNotice(null)
+    try {
+      const result = await retestRaccoonAccountOnProxy(proxyId, accountId)
+      setStatus(result.status)
+      if (!result.direct.ok) {
+        setNotice({
+          tone: "error",
+          text: `${nickname} 直连测试未通过，未停用代理：${result.direct.message ?? "账号不可用"}`,
+        })
+      } else if (result.proxied?.ok) {
+        setNotice({ tone: "ok", text: `${nickname} 直连和指定代理测试均通过` })
+      } else {
+        setNotice({
+          tone: "error",
+          text: `${nickname} 直连可用，但指定代理测试失败，代理已自动停用：${result.proxied?.message ?? "代理下账号不可用"}`,
+        })
+      }
+    } catch (err: any) {
+      setNotice({ tone: "error", text: err?.message ?? String(err) })
+    } finally {
+      setRetestingKey(null)
     }
   }
 
@@ -579,6 +608,12 @@ export function RaccoonProxyPool() {
                                 <span>成功 {item.successCount}</span>
                                 <span>失败 {item.failureCount}</span>
                                 {item.lastLatencyMs !== null ? <span>延迟 {item.lastLatencyMs}ms</span> : null}
+                                {item.egressIp ? <span>出口 {item.egressIp}</span> : null}
+                                {(item.duplicateProxyIds?.length ?? 0) > 0 ? (
+                                  <span className={styles.itemErr}>
+                                    出口与 {item.duplicateProxyIds?.length} 条代理重复
+                                  </span>
+                                ) : null}
                                 {item.lastError ? (
                                   <span className={styles.itemErr}>最近错误：{item.lastError}</span>
                                 ) : null}
@@ -590,7 +625,18 @@ export function RaccoonProxyPool() {
                                       key={acc.accountId}
                                       className={clsx(styles.assignedChip, acc.rebalanced && styles.assignedChipWarn)}
                                     >
-                                      {acc.rebalanced ? "故障均衡" : acc.bound ? "绑定" : "均衡"}：{acc.nickname}
+                                      <span>
+                                        {acc.rebalanced ? "故障均衡" : acc.bound ? "绑定" : "均衡"}：{acc.nickname}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        className={styles.retestButton}
+                                        disabled={retestingKey !== null || testingAll}
+                                        aria-label={`重测 ${acc.nickname}`}
+                                        onClick={() => void onRetestAccount(item.id, acc.accountId, acc.nickname)}
+                                      >
+                                        {retestingKey === `${item.id}:${acc.accountId}` ? "测试中…" : "重测"}
+                                      </button>
                                     </span>
                                   ))}
                                 </div>

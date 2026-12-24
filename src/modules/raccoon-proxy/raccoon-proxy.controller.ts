@@ -5,11 +5,34 @@ import { AppError } from "../../core/errors.ts"
 import { sendJson } from "../../http/respond.ts"
 import type { RaccoonProxyPoolService } from "./raccoon-proxy.service.ts"
 
+export interface RaccoonAccountRetestResult {
+  accountId: string
+  proxyId: string
+  direct: { ok: boolean; modelId?: string; message?: string }
+  proxied?: { ok: boolean; modelId?: string; message?: string }
+  proxyDisabled: boolean
+  status: ReturnType<RaccoonProxyPoolService["getStatus"]>
+}
+
+export interface RaccoonLoginCancelResult {
+  accountId: string
+  deleted: boolean
+  reason?: string
+}
+
 function badRequest(message: string): never {
   throw new AppError(400, "invalid_request", message)
 }
 
-export function createRaccoonProxyController({ service }: { service: RaccoonProxyPoolService }) {
+export function createRaccoonProxyController({
+  service,
+  retestAccountOnProxy,
+  cancelLogin,
+}: {
+  service: RaccoonProxyPoolService
+  retestAccountOnProxy?: (accountId: string, proxyId: string) => Promise<RaccoonAccountRetestResult>
+  cancelLogin?: (accountId: string) => Promise<RaccoonLoginCancelResult>
+}) {
   const router = express.Router()
   router.use(express.json({ limit: "1mb", type: () => true }))
 
@@ -77,6 +100,18 @@ export function createRaccoonProxyController({ service }: { service: RaccoonProx
     sendJson(res, 200, { results, status: service.getStatus() })
   })
 
+  /** 取消 Raccoon 登录并清理没有凭据的占位账号。 */
+  router.post("/login/cancel", async (req, res) => {
+    if (!cancelLogin) badRequest("Raccoon 登录取消功能未装配")
+    const accountId = typeof req.body?.accountId === "string" ? req.body.accountId.trim() : ""
+    if (!accountId) badRequest("账号 id 不能为空")
+    try {
+      sendJson(res, 200, await cancelLogin(accountId))
+    } catch (err: any) {
+      badRequest(err?.message ?? String(err))
+    }
+  })
+
   /** 重置所有或指定代理的冷却与健康计数。 */
   router.post("/health/reset", (req, res) => {
     const id = typeof req.body?.id === "string" && req.body.id.trim() ? req.body.id.trim() : undefined
@@ -113,6 +148,17 @@ export function createRaccoonProxyController({ service }: { service: RaccoonProx
     try {
       const result = await service.testProxy(req.params.id)
       sendJson(res, 200, { result, status: service.getStatus() })
+    } catch (err: any) {
+      badRequest(err?.message ?? String(err))
+    }
+  })
+
+  /** 先直连重测账号，再强制通过指定代理重测。 */
+  router.post("/proxies/:proxyId/accounts/:accountId/retest", async (req, res) => {
+    if (!retestAccountOnProxy) badRequest("账号重测功能未装配")
+    try {
+      const result = await retestAccountOnProxy(req.params.accountId, req.params.proxyId)
+      sendJson(res, 200, result)
     } catch (err: any) {
       badRequest(err?.message ?? String(err))
     }

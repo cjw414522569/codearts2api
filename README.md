@@ -21,7 +21,7 @@
 ```bash
 docker pull ghcr.io/zhuweiyou/codearts2api:latest
 docker run -d --name codearts2api \
-  -p 8080:8080 \
+  -p 6000:6000 \
   -v codearts2api-data:/data \
   ghcr.io/zhuweiyou/codearts2api:latest
 ```
@@ -35,7 +35,7 @@ docker run -d --name codearts2api \
 docker exec codearts2api cat /data/admin-key
 ```
 
-打开 `http://<主机>:8080/admin` 进入。管理接口自带鉴权，`-p 8080:8080` 不会把后台直接
+打开 `http://<主机>:6000/admin` 进入。管理接口自带鉴权，`-p 6000:6000` 不会把后台直接
 暴露给公网；公网部署仍需自行终结 TLS（见 [`AGENTS.md`](AGENTS.md)）。
 
 ### 容器里跑浏览器链路（豆包扫码登录 / 每日签到 / zcode captcha）
@@ -63,7 +63,7 @@ docker build -f Dockerfile.browser -t codearts2api:browser .
 # docker build -f Dockerfile.browser --build-arg BASE=codearts2api -t codearts2api:browser .
 
 docker run -d --name codearts2api \
-  -p 8080:8080 -p 5900:5900 \
+  -p 6000:6000 -p 5900:5900 \
   -v codearts2api-data:/data \
   -e C2A_VNC=1 \
   codearts2api:browser
@@ -90,7 +90,7 @@ pnpm run build   # 前端(dist/) + 后端(dist-server/) 一起构建
 pnpm start       # 运行后端编译产物 dist-server/index.js
 ```
 
-启动后打开 <http://127.0.0.1:8080/admin>。首次启动会在日志里打印一次管理密钥
+启动后打开 <http://127.0.0.1:6000/admin>。首次启动会在日志里打印一次管理密钥
 （默认状态目录 `~/.codearts2api`，可用 `CODEARTS2API_HOME` 指定），用它在登录页进入后台。
 
 ### 网络与代理（三级代理：账号 > 渠道 > 全局）
@@ -158,6 +158,14 @@ channels:
 
 顶栏右侧还有 **「回调修复」**（远程部署时第三方登录跳回 `127.0.0.1` 打不开，可让服务器
 本机重放）与**主题切换**（跟随系统 / 浅色 / 深色）。
+
+### Raccoon（商汤）账号与代理
+
+- 新建账号时，关闭未完成登录的弹窗后，后台会检查并清理没有凭据的占位账号。若浏览器拦截了弹窗，仍可用手动链接继续登录。
+- 在代理池中点账号旁的「重测」，先验证直连，再用同一账号测试指定代理。直连正常、代理测试失败时会停用该代理。直连失败时保留代理。
+- 调用 API 时，如果账号凭据损坏或续期确认登录已失效，系统会停用该账号，并在同一次请求中尝试下一个可用账号。临时续期失败只会跳过该账号。开始输出后不会重放请求。
+- 对话遇到 HTTP 502 时，最多额外换号一次。默认首次 502 就停用原账号，可用 `CODEARTS2API_AUTO_DISABLE_502_THRESHOLD` 设置连续次数（1–10），或设 `CODEARTS2API_AUTO_DISABLE_502_ENABLED=0` 关闭因 502 自动停用账号的功能。
+
 ### 多把调用方 Key（分组授权）
 
 默认只有一把网关 Key。要「按人发 Key、按人限模型、按人看用量」时，用顶栏「调用方」页：

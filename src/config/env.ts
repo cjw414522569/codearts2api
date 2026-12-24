@@ -5,7 +5,7 @@
  */
 
 /** 默认管理端口。 */
-export const DEFAULT_PORT = 8080
+export const DEFAULT_PORT = 6000
 
 /** 解析端口（1–65535 整数，否则抛错）。 */
 export function resolvePort(env = process.env): number {

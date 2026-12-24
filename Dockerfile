@@ -43,12 +43,12 @@ COPY --from=build /app/dist-server ./dist-server
 ENV NODE_ENV=production
 # 本程序自己的状态目录（账号池、凭据、网关 Key、管理密钥），挂卷持久化
 ENV CODEARTS2API_HOME=/data
-ENV PORT=8080
+ENV PORT=6000
 # 上游网关的监听地址硬编码为 127.0.0.1，容器外无法直达，因此由本服务反代 /v1/*
 ENV PROXY_GATEWAY=1
 ENV DSH_OPENAI_GATEWAY_PORT=8326
 
 VOLUME ["/data"]
-EXPOSE 8080
+EXPOSE 6000
 
 CMD ["node", "dist-server/index.js"]

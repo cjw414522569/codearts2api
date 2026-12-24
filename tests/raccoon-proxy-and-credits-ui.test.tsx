@@ -99,6 +99,96 @@ test("RaccoonProxyPool 仅在选中 raccoon 时显示代理池按钮并支持弹
   assert.ok(screen.getByText("本地代理"))
 })
 
+test("代理列表中的账号重测先验证直连，再在指定代理失败时提示自动停用", async () => {
+  const pool = {
+    ...initialPool,
+    enabled: true,
+    summary: { total: 1, enabled: 1, healthy: 1 },
+    proxies: [
+      {
+        id: "p1",
+        url: "http://127.0.0.1:7890",
+        name: "本地代理",
+        enabled: true,
+        createdAt: new Date().toISOString(),
+        healthy: true,
+        cooldownLeftMs: 0,
+        consecutiveFailures: 0,
+        successCount: 0,
+        failureCount: 0,
+        lastLatencyMs: null,
+        lastCheckedAt: null,
+        lastError: null,
+        assignedAccounts: [{ accountId: "acc-1", nickname: "测试账号", bound: true, rebalanced: false }],
+      },
+    ],
+    accounts: [
+      {
+        accountId: "acc-1",
+        nickname: "测试账号",
+        enabled: true,
+        boundProxyIds: ["p1"],
+        effectiveProxyId: "p1",
+        effectiveProxyLabel: "本地代理",
+        mode: "bound" as const,
+      },
+    ],
+  }
+  const disabledPool = {
+    ...pool,
+    summary: { total: 1, enabled: 0, healthy: 0 },
+    proxies: [{ ...pool.proxies[0], enabled: false, healthy: false }],
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith("/admin/raccoon-proxy/api/") && (!init?.method || init.method === "GET")) {
+      return new Response(JSON.stringify(pool), { status: 200 })
+    }
+    if (url.endsWith("/admin/raccoon-proxy/api/proxies/p1/accounts/acc-1/retest") && init?.method === "POST") {
+      return new Response(
+        JSON.stringify({
+          accountId: "acc-1",
+          proxyId: "p1",
+          direct: { ok: true, modelId: "model-a" },
+          proxied: { ok: false, modelId: "model-a", message: "代理连接失败" },
+          proxyDisabled: true,
+          status: disabledPool,
+        }),
+        { status: 200 },
+      )
+    }
+    return new Response(JSON.stringify(pool), { status: 200 })
+  })
+  vi.stubGlobal("fetch", fetchMock)
+
+  await act(async () => {
+    render(
+      <div>
+        <div className="dim-jh-providerRow" data-provider="raccoon">
+          <button type="button" className="dim-jh-provider" aria-selected="true">
+            Raccoon (商汤)
+          </button>
+        </div>
+        <main className="dim-jh-panel">
+          <span className="dim-jh-channelModelActions">
+            <button type="button">模型</button>
+          </span>
+        </main>
+        <RaccoonProxyPool />
+      </div>,
+    )
+  })
+  await act(async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Raccoon 代理池设置" }))
+  })
+  const retest = await screen.findByRole("button", { name: "重测 测试账号" })
+  await act(async () => {
+    fireEvent.click(retest)
+  })
+  assert.ok(await screen.findByText(/直连可用，但指定代理测试失败/))
+  assert.ok(screen.getByText("已停用"))
+})
+
 test("CreditsStaleBadge 在积分查询失败回退缓存时于积分后追加括号提示，恢复后自动清除", async () => {
   await act(async () => {
     render(

@@ -3,11 +3,13 @@ import { useSearchParams } from "react-router-dom"
 
 import { hostRpcCall } from "../../api/rpc"
 import { ensureUpstreamPage } from "../../api/upstream"
+import { AccountTokenUsage } from "./AccountTokenUsage"
 import { CreditsStaleBadge } from "./CreditsStaleBadge"
 import { DoubaoCookieGuide } from "./DoubaoCookieGuide"
 import { MobileProviderPicker } from "./MobileProviderPicker"
 import { ModelsPanelHost } from "./ModelsPanelHost"
 import { RaccoonProxyPool } from "./RaccoonProxyPool"
+import { RaccoonAutoRegister } from "./RaccoonAutoRegister"
 
 function ChannelsView() {
   const [Page, setPage] = useState<React.ComponentType<any> | null>(null)
@@ -46,7 +48,9 @@ export default function ChannelsPage() {
       <ChannelsView />
       <DoubaoCookieGuide />
       <RaccoonProxyPool />
+      <RaccoonAutoRegister />
       <CreditsStaleBadge />
+      <AccountTokenUsage />
       <MobileProviderPicker />
       <ModelsPanelHost />
     </div>

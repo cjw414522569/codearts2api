@@ -239,7 +239,7 @@ jobs:
           echo "Smoke image: $IMAGE"
           docker run -d --name "smoke-${{ matrix.arch }}" \
             -e CODEARTS2API_ADMIN_AUTH=0 -e DSH_OPENAI_GATEWAY_ENABLED=0 \
-            -p 18080:8080 "$IMAGE"
+            -p 18080:6000 "$IMAGE"
           ok=0
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18080/healthz > /tmp/hz 2>/dev/null; then ok=1; break; fi

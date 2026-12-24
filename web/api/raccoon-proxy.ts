@@ -23,6 +23,8 @@ export interface RaccoonProxyView {
   lastLatencyMs: number | null
   lastCheckedAt: string | null
   lastError: string | null
+  egressIp?: string | null
+  duplicateProxyIds?: string[]
   assignedAccounts?: AssignedAccountRef[]
 }
 
@@ -158,5 +160,32 @@ export function resetRaccoonProxyHealth(id?: string): Promise<RaccoonProxyPoolSt
   return request("/health/reset", {
     method: "POST",
     body: JSON.stringify(id ? { id } : {}),
+  })
+}
+
+/** 取消未完成的 Raccoon 登录。服务端只会删除没有凭据的占位账号。 */
+export function cancelRaccoonLogin(accountId: string): Promise<{
+  accountId: string
+  deleted: boolean
+  reason?: string
+}> {
+  return request("/login/cancel", {
+    method: "POST",
+    body: JSON.stringify({ accountId }),
+  })
+}
+
+export interface RaccoonAccountRetestResult {
+  accountId: string
+  proxyId: string
+  direct: { ok: boolean; modelId?: string; message?: string }
+  proxied?: { ok: boolean; modelId?: string; message?: string }
+  proxyDisabled: boolean
+  status: RaccoonProxyPoolStatus
+}
+
+export function retestRaccoonAccountOnProxy(proxyId: string, accountId: string): Promise<RaccoonAccountRetestResult> {
+  return request(`/proxies/${encodeURIComponent(proxyId)}/accounts/${encodeURIComponent(accountId)}/retest`, {
+    method: "POST",
   })
 }

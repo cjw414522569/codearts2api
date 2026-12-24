@@ -300,7 +300,7 @@ function readExactBytes(
   })
 }
 
-async function openHttpConnectTunnel(
+export async function openHttpConnectTunnel(
   proxy: ParsedProxyUrl,
   targetHost: string,
   targetPort: number,
@@ -402,7 +402,7 @@ async function buildSocks5AddressPayload(proxy: ParsedProxyUrl, rawTargetHost: s
   return Buffer.concat([Buffer.from([0x03, hostBuf.length]), hostBuf])
 }
 
-async function openSocks5Tunnel(
+export async function openSocks5Tunnel(
   proxy: ParsedProxyUrl,
   targetHost: string,
   targetPort: number,

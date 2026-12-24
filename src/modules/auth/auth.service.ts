@@ -192,7 +192,7 @@ export function isAdminAuthorized(request, key) {
  *   书签 / 外链点进 `/admin`（那是顶层 GET 导航，Lax 允许）；
  * - `Path=/`：`/api/jet-hub` 与 `/admin/assets/*` 都要带；
  * - `Secure`：仅在 HTTPS 下加。**刻意不默认开启** —— 本服务自身只提供明文
- *   HTTP，若默认带 `Secure`，用户按 README 直连 `http://ip:8080` 时浏览器
+ *   HTTP，若默认带 `Secure`，用户按 README 直连 `http://ip:6000` 时浏览器
  *   会**静默不存**这个 Cookie，表现为「密码输对了但还是让我登录」，极难排查。
  *
  * @param key - 管理密钥。

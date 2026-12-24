@@ -320,11 +320,33 @@
 }
 
 .assignedChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 11px;
   padding: 1px 7px;
   border-radius: 6px;
   background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 10%, transparent);
   color: var(--dsw-alias-brand-primary, #1677ff);
+}
+
+.retestButton {
+  border: 0;
+  padding: 0 3px;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    background: color-mix(in srgb, currentColor 14%, transparent);
+  }
+
+  &:disabled {
+    cursor: default;
+    opacity: 0.65;
+  }
 }
 
 .assignedChipWarn {

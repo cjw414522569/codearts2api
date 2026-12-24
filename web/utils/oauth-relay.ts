@@ -9,6 +9,9 @@
  * 端口范围与后端 `src/modules/oauth-relay/oauth-relay.service.ts` 的 parseLoopbackUrl 保持一致：**1024–65535**。
  */
 
+import { cancelRaccoonLogin } from "../api/raccoon-proxy"
+import { consumeRaccoonLoginAccountId, finishCancelledRaccoonLogin } from "../api/rpc"
+
 const LOOPBACK = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]):(\d{2,5})(\/[^\s]*)?$/i
 
 /** 端口是否在后端允许范围（1024–65535）。 */
@@ -52,6 +55,44 @@ export function isReplayableUrl(raw: string, origin?: string): boolean {
   return loopbackFromRelay(text, origin) !== text
 }
 
+/** 监视 Raccoon 登录弹窗。窗口关闭后延迟清理占位账号，给成功落库留出时间。 */
+function watchRaccoonLoginWindow(loginWindow: Window | null, accountId: string): void {
+  if (!loginWindow) return
+  const startedAt = Date.now()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let sawOpen = false
+  const check = () => {
+    let closed = false
+    try {
+      closed = loginWindow.closed
+    } catch {
+      // WindowProxy 的 closed 属性通常可读，读取失败时停止监视，不做删除。
+      return
+    }
+    if (closed && !sawOpen) {
+      // 浏览器可能返回一个已关闭的 WindowProxy 表示弹窗被拦截。此时用户仍可能
+      // 点击界面里的手动链接，不能把它当作用户主动关闭登录窗口。
+      return
+    }
+    if (closed) {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = setTimeout(() => {
+        void cancelRaccoonLogin(accountId)
+          .then((result) => {
+            if (result.deleted && result.accountId === accountId) finishCancelledRaccoonLogin(accountId)
+          })
+          .catch(() => undefined)
+      }, 2000)
+      return
+    }
+    sawOpen = true
+    // 上游登录轮询最长 5 分钟。超过这个时间交给上游自己的超时处理，避免宿主留下定时器。
+    if (Date.now() - startedAt >= 6 * 60 * 1000) return
+    timer = setTimeout(check, 250)
+  }
+  check()
+}
+
 /**
  * 安装浏览器端的自动中继（等价旧 UI 的 window.open 改写 + DOM 链接改写）。
  * 幂等；仅在浏览器环境执行。
@@ -68,10 +109,17 @@ export function installOAuthRelay(): void {
   const rawOpen = w.open ? w.open.bind(window) : null
   if (rawOpen) {
     w.open = function (url?: any, name?: any, features?: any) {
+      const rawUrl = String(url ?? "")
+      const raccoonAccountId = consumeRaccoonLoginAccountId(rawUrl, window.location.origin)
+      const targetUrl = relayLoopbackUrl(rawUrl, window.location.origin)
       try {
-        return rawOpen(relayLoopbackUrl(String(url ?? ""), window.location.origin), name, features)
+        const opened = rawOpen(targetUrl, name, features)
+        if (raccoonAccountId) watchRaccoonLoginWindow(opened, raccoonAccountId)
+        return opened
       } catch {
-        return rawOpen(url, name, features)
+        const opened = rawOpen(url, name, features)
+        if (raccoonAccountId) watchRaccoonLoginWindow(opened, raccoonAccountId)
+        return opened
       }
     }
   }

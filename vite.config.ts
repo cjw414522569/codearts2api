@@ -36,18 +36,18 @@ export default defineConfig({
   // 路由为显式声明（web/routes.tsx），不用文件路由插件。
   plugins: [react()],
   server: {
-    // dev：仅把这些后端接口反代到 127.0.0.1:8080；其余路径走 SPA 回退到 index.html。
+    // dev：仅把这些后端接口反代到 127.0.0.1:6000；其余路径走 SPA 回退到 index.html。
     proxy: {
-      "/api": "http://127.0.0.1:8080",
-      "/healthz": "http://127.0.0.1:8080",
-      "/v1": "http://127.0.0.1:8080",
-      "/admin/logout": "http://127.0.0.1:8080",
-      "/admin/callers/api": "http://127.0.0.1:8080",
-      "/admin/dashboard/api": "http://127.0.0.1:8080",
-      "/admin/models/api": "http://127.0.0.1:8080",
+      "/api": "http://127.0.0.1:6000",
+      "/healthz": "http://127.0.0.1:6000",
+      "/v1": "http://127.0.0.1:6000",
+      "/admin/logout": "http://127.0.0.1:6000",
+      "/admin/callers/api": "http://127.0.0.1:6000",
+      "/admin/dashboard/api": "http://127.0.0.1:6000",
+      "/admin/models/api": "http://127.0.0.1:6000",
       // 回调修复：重放接口 + 中继（/relay/<port>/...）
-      "/admin/oauth-relay": "http://127.0.0.1:8080",
-      "/relay": "http://127.0.0.1:8080",
+      "/admin/oauth-relay": "http://127.0.0.1:6000",
+      "/relay": "http://127.0.0.1:6000",
     },
   },
   build: {

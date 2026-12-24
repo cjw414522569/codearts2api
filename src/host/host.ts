@@ -71,6 +71,7 @@ import {
   createCredentialResolver,
 } from "../modules/auto-disable/auto-disable-502.service.ts"
 import { createRaccoonProxyPoolService } from "../modules/raccoon-proxy/raccoon-proxy.service.ts"
+import { installRaccoonFailover } from "./raccoon-failover.ts"
 
 /** 凭据文档名（与官方实现一致）。 */
 const CREDENTIALS_FILENAME = ".credentials.yaml"
@@ -220,34 +221,43 @@ export async function createHost() {
   ctx.provide("connection", connection.service)
 
   // ④ llm：真实的 LLM 运行时。必须在 ctx.plugin 之前构造（它自己 provide）。
-  new LlmRuntime(ctx)
+  const runtime = new LlmRuntime(ctx)
 
   // ④.5 Raccoon (商汤) 代理池与 502 自动禁用：必须在 ctx.plugin(plugin) 之前安装 fetch 拦截，
   //      否则 RaccoonAdapter 构造时缓存的默认 fetch 引用会绕过代理池与 502 识别。
   const credentialResolver = createCredentialResolver(ctx)
+  if (!credentialResolver) throw new Error("上游凭据服务未就绪")
+  // 通过管理 RPC 停用，保留上游目录变更通知。
+  const disableAccount = async (accountId: string) => {
+    const route = connection.routes.get(JET_HUB_PATH)
+    if (route === undefined) throw new Error("上游未注册管理端点")
+    const response = await route.fetch(
+      new Request(`http://127.0.0.1${JET_HUB_PATH}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(rpcEnvelope("account.update", { accountId, patch: { enabled: false } }, "auto-disable")),
+      }),
+    )
+    if (!response.ok || !(await response.json())?.result?.ok) throw new Error("上游未确认账号停用")
+  }
   const autoDisable502 = createAutoDisable502Service({
     home,
     logger: ctx.logger,
     resolveCredential: credentialResolver,
-    disableAccount: async (accountId) => {
-      const route = connection.routes.get(JET_HUB_PATH)
-      if (route === undefined) return
-      await route.fetch(
-        new Request(`http://127.0.0.1${JET_HUB_PATH}`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(
-            rpcEnvelope("account.update", { accountId, patch: { enabled: false } }, "auto-disable-502"),
-          ),
-        }),
-      )
-    },
+    disableAccount,
+  })
+  const failover = installRaccoonFailover(runtime, {
+    autoDisable502,
+    resolveCredential: credentialResolver,
+    disableAccount,
+    logger: ctx.logger,
   })
   const raccoonProxyPool = createRaccoonProxyPoolService({
     home,
     logger: ctx.logger,
     resolveCredential: credentialResolver,
-    onRaccoonHttp502: (info) => autoDisable502.disableRaccoonByTokenOn502(info),
+    onRaccoonHttp502: failover.onHttp502,
+    onRaccoonAuthRejected: failover.onAuthRejected,
     onRaccoonSuccess: ({ accountId }) => {
       if (accountId) autoDisable502.resetAccountCounter(accountId)
     },
@@ -260,6 +270,7 @@ export async function createHost() {
   let fiber
   try {
     fiber = await ctx.plugin(plugin)
+    failover.attachPool(ctx.get("accountPool"))
   } catch (error) {
     restoreRaccoonFetch()
     throw error

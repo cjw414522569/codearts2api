@@ -130,7 +130,7 @@ pnpm install                                   # 从 GitHub 拉取上游并现�
 pnpm run build                                 # 构建前端(vp build→dist/) + 后端(tsc→dist-server/)，后端会做类型检查
 pnpm run build:web                             # 仅前端
 pnpm run build:server                          # 仅后端（tsc 类型检查 + 产出 dist-server/）
-pnpm start                                     # = node dist-server/index.js（需先 build），默认 http://127.0.0.1:8080/admin
+pnpm start                                     # = node dist-server/index.js（需先 build），默认 http://127.0.0.1:6000/admin
 pnpm dev                                       # 开发：node --watch --import vite-plus/register src/index.ts
 pnpm test                                      # = vp test run（Vitest）
 pnpm run dev:web                               # = vp dev（前端 dev server + proxy）
@@ -150,7 +150,7 @@ pnpm run format:check                          # = vp fmt --check .
 | 变量                         | 默认              | 说明                                                                              |
 | ---------------------------- | ----------------- | --------------------------------------------------------------------------------- |
 | `CODEARTS2API_HOME`          | `~/.codearts2api` | **本程序自己的状态目录**：账号池、凭据、网关 Key、管理密钥全在这里                |
-| `PORT`                       | `8080`            | 本服务端口（管理界面 + RPC + 反代）                                               |
+| `PORT`                       | `6000`            | 本服务端口（管理界面 + RPC + 反代）                                               |
 | `HOST`                       | `0.0.0.0`         | 监听地址                                                                          |
 | `PROXY_GATEWAY`              | **开**            | 把 `/v1/*` 反代到插件网关；置 `0/false/off/no` 关闭（直连 `8326` 仍可用）         |
 | `CODEARTS2API_ADMIN_KEY`     | 自动生成          | **管理后台访问密钥**（与网关 Key 是两把，见[安全边界](#安全边界)）                |
@@ -205,7 +205,7 @@ chmod 600 ~/.codearts2api/.credentials.yaml      # 权限校验要求，否则�
 ### 本机直跑
 
 ```bash
-pnpm run build && PORT=8080 CODEARTS2API_HOME=/var/lib/codearts2api node dist-server/index.js
+pnpm run build && PORT=6000 CODEARTS2API_HOME=/var/lib/codearts2api node dist-server/index.js
 ```
 
 一个端口同时提供 `/admin`（带登录页）与 `/v1/*`（反代默认已开）。首次启动会在日志里
@@ -219,14 +219,14 @@ pnpm run build && PORT=8080 CODEARTS2API_HOME=/var/lib/codearts2api node dist-se
 ```bash
 docker build -t codearts2api .
 docker run -d --name codearts2api \
-  -p 8080:8080 \
+  -p 6000:6000 \
   -v codearts2api-data:/data \
   codearts2api
 ```
 
 `CODEARTS2API_HOME=/data` 已由镜像设好并声明为 `VOLUME`；**不挂卷则容器重建后账号会丢**。
 
-> ✅ **管理接口自带鉴权**，`-p 8080:8080` 不会把后台暴露给公网。
+> ✅ **管理接口自带鉴权**，`-p 6000:6000` 不会把后台暴露给公网。
 > 首次启动自动生成管理密钥到 `/data/admin-key`，打开 `/admin` 用登录页进入即可，
 > **不需要**配 nginx Basic Auth / OAuth / IP 白名单。详见[安全边界](#安全边界)。
 > 仍需自行解决 TLS，否则密钥与对话内容在链路上是明文。
@@ -253,7 +253,7 @@ docker exec codearts2api cat /data/admin-key
 docker pull ghcr.io/zhuweiyou/codearts2api:latest
 
 docker run -d --name codearts2api \
-  -p 8080:8080 \
+  -p 6000:6000 \
   -v codearts2api-data:/data \
   ghcr.io/zhuweiyou/codearts2api:latest
 ```
@@ -274,7 +274,7 @@ docker run -d --name codearts2api \
 
 插件网关的监听地址在上游是**硬编码**的 `127.0.0.1`（`DEFAULT_GATEWAY_HOST` 不可经环境
 变量修改 —— 那是上游刻意的安全边界，避免被误暴露成公网服务）。所以容器外**无法**直接
-访问 `8326`。本服务因此**默认**把 `/v1/*` 透明转发到回环上的网关，对外只需暴露 8080。
+访问 `8326`。本服务因此**默认**把 `/v1/*` 透明转发到回环上的网关，对外只需暴露 6000。
 
 需要关闭时设 `PROXY_GATEWAY=0`（网关照旧监听 8326，仍可直连）。
 
@@ -290,12 +290,12 @@ server {
 
   # 管理界面：**不需要**再加 Basic Auth —— 本服务自己有登录页
   location / {
-    proxy_pass http://127.0.0.1:8080;
+    proxy_pass http://127.0.0.1:6000;
   }
 
   # OpenAI 兼容接口：流式，必须关闭缓冲
   location /v1/ {
-    proxy_pass http://127.0.0.1:8080;
+    proxy_pass http://127.0.0.1:6000;
     proxy_buffering off;          # 否则 SSE 被攒起来再吐，客户端会超时
     proxy_read_timeout 600s;
     proxy_set_header Connection '';

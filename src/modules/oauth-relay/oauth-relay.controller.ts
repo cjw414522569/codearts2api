@@ -71,12 +71,12 @@ function pagePatchScript(port) {
 }
 
 // 静态属性里的根相对路径（src/href/action/url()）也顺手补前缀，覆盖不经过 fetch 的资源
-function rewriteHtml(text, port) {
+function rewriteHtml(text, port, extraScript = "") {
   const prefix = `${RELAY_PREFIX}${port}`
   let out = text
   out = out.replace(/\b(src|href|action)=("|')\/(?!\/|relay\/)/gi, (_m, attr, quote) => `${attr}=${quote}${prefix}/`)
   out = out.replace(/url\((["']?)\/(?!\/|relay\/)/gi, (_m, quote) => `url(${quote}${prefix}/`)
-  const patch = pagePatchScript(port)
+  const patch = pagePatchScript(port) + (extraScript || "")
   if (/<head[^>]*>/i.test(out)) out = out.replace(/<head[^>]*>/i, (m) => m + patch)
   else out = patch + out
   return out
@@ -242,7 +242,13 @@ export function createOAuthRelay(options: any = {}) {
         html = `<pre>读取上游登录页失败：${String(error)}</pre>`
       }
       if (html.length > HTML_LIMIT) html = html.slice(0, HTML_LIMIT)
-      const body = Buffer.from(rewriteHtml(html, port), "utf8")
+      const isRaccoonLogin =
+        rest === "/raccoon/login" || rest.startsWith("/raccoon/login?") || rest.startsWith("/raccoon/login/")
+      const extraScript =
+        isRaccoonLogin && typeof options.raccoonAutoRegisterScript === "function"
+          ? String(options.raccoonAutoRegisterScript() || "")
+          : ""
+      const body = Buffer.from(rewriteHtml(html, port, extraScript), "utf8")
       delete outHeaders["content-length"]
       delete outHeaders["content-encoding"]
       writeHead(response, upstream.status, outHeaders)

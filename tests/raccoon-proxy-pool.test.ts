@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { createServer, type Server } from "node:http"
 import { createServer as createNetServer, type Server as NetServer } from "node:net"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "vite-plus/test"
@@ -730,4 +730,138 @@ test("停用账号不占用代理负载名额，但仍出现在账号视图里",
     true,
     "停用账号仍应出现在账号视图里（便于界面展示）",
   )
+})
+
+test("账号探测上下文强制直连或指定代理，指定代理失败不会回退直连", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "c2a-raccoon-probe-context-"))
+  t.onTestFinished(() => rmSync(home, { recursive: true, force: true }))
+  const calls: string[] = []
+  const svc = createRaccoonProxyPoolService({
+    home,
+    transport: async (_input, _init, proxy) => {
+      calls.push(proxy.raw)
+      if (proxy.raw.endsWith(":9102")) throw new Error("ECONNREFUSED")
+      return new Response("proxied", { status: 200 })
+    },
+  })
+  await svc.load()
+  const p1 = (await svc.addProxy({ url: "http://127.0.0.1:9101" })).entry
+  const p2 = (await svc.addProxy({ url: "http://127.0.0.1:9102" })).entry
+  await svc.updateSettings({ enabled: true, fallbackDirect: false })
+
+  let directCalls = 0
+  const directFetch = (async () => {
+    directCalls += 1
+    return new Response("direct", { status: 200 })
+  }) as typeof fetch
+
+  const direct = await svc.runDirect(() =>
+    svc.fetchWithPool("https://xiaohuanxiong.com/api/test", undefined, directFetch, "acc-1"),
+  )
+  assert.equal(await direct.text(), "direct")
+  assert.equal(directCalls, 1)
+  assert.deepEqual(calls, [])
+
+  const proxied = await svc.runWithProxy(p1.id, "acc-1", () =>
+    svc.fetchWithPool("https://xiaohuanxiong.com/api/test", undefined, directFetch, "acc-1"),
+  )
+  assert.equal(await proxied.text(), "proxied")
+  assert.deepEqual(calls, [p1.url])
+
+  await assert.rejects(
+    () =>
+      svc.runWithProxy(p2.id, "acc-1", () =>
+        svc.fetchWithPool("https://xiaohuanxiong.com/api/test", undefined, directFetch, "acc-1"),
+      ),
+    /ECONNREFUSED/,
+  )
+  assert.equal(directCalls, 1, "指定代理失败时不得回退直连")
+  assert.deepEqual(calls, [p1.url, p2.url])
+})
+
+test("代理池开启且关闭回退直连时无可用代理必须报错，关闭代理池时绑定账号显示直连", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "c2a-raccoon-no-direct-fallback-"))
+  t.onTestFinished(() => rmSync(home, { recursive: true, force: true }))
+  mkdirSync(join(home, "jet-hub"), { recursive: true })
+  writeFileSync(
+    join(home, "jet-hub", "state.json"),
+    JSON.stringify({ accounts: [{ id: "acc-1", provider: "raccoon", nickname: "账号1", enabled: true }] }),
+    "utf8",
+  )
+  const svc = createRaccoonProxyPoolService({ home, transport: async () => new Response("proxy") })
+  await svc.load()
+  const proxy = (await svc.addProxy({ url: "http://127.0.0.1:9103" })).entry
+  await svc.setAccountBinding("acc-1", [proxy.id])
+  await svc.updateSettings({ enabled: true, fallbackDirect: false })
+  await svc.updateProxy(proxy.id, { enabled: false })
+  await assert.rejects(
+    () => svc.fetchWithPool("https://xiaohuanxiong.com/api/test", undefined, fetch, "acc-1"),
+    /当前均不可用|无可用代理/,
+  )
+
+  await svc.updateSettings({ enabled: false })
+  const status = await svc.getStatusAsync()
+  const account = status.accounts.find((item) => item.accountId === "acc-1")
+  assert.equal(account?.mode, "direct")
+  assert.equal(account?.effectiveProxyId, null)
+  assert.equal(account?.effectiveProxyLabel, "直连")
+})
+
+test("代理健康计数与冷却状态会持久化并在重启后恢复", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "c2a-raccoon-health-persist-"))
+  t.onTestFinished(() => rmSync(home, { recursive: true, force: true }))
+  const svc = createRaccoonProxyPoolService({
+    home,
+    transport: async () => {
+      throw new Error("ECONNREFUSED")
+    },
+  })
+  await svc.load()
+  const proxy = (await svc.addProxy({ url: "http://127.0.0.1:9104" })).entry
+  await svc.updateSettings({ enabled: true, fallbackDirect: true })
+  await svc.fetchWithPool(
+    "https://xiaohuanxiong.com/api/test",
+    undefined,
+    (async () => new Response("direct")) as typeof fetch,
+  )
+  await new Promise((resolve) => setTimeout(resolve, 30))
+
+  const persisted = JSON.parse(readFileSync(join(home, "raccoon-proxy-pool.json"), "utf8"))
+  assert.equal(persisted.health[proxy.id].failureCount, 1)
+  const reloaded = createRaccoonProxyPoolService({ home, transport: async () => new Response("proxy") })
+  await reloaded.load()
+  const restored = reloaded.getStatus().proxies.find((item) => item.id === proxy.id)
+  assert.equal(restored?.failureCount, 1)
+  assert.equal(restored?.healthy, false)
+})
+
+test("代理池关闭时账号重测仍只走指定代理，代理 502 不停用账号", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "c2a-raccoon-probe-disabled-"))
+  t.onTestFinished(() => rmSync(home, { recursive: true, force: true }))
+  const called: string[] = []
+  const svc = createRaccoonProxyPoolService({
+    home,
+    transport: async (_input, _init, proxy) => {
+      called.push(proxy.raw)
+      return new Response("bad gateway", { status: 502 })
+    },
+    onRaccoonHttp502: () => called.push("disable"),
+  })
+  await svc.load()
+  const proxy = (await svc.addProxy({ url: "http://127.0.0.1:9315" })).entry
+  await svc.updateSettings({ enabled: false })
+  const original = globalThis.fetch
+  globalThis.fetch = async () => new Response("direct")
+  const restore = svc.installGlobalFetchHook()
+  t.onTestFinished(() => {
+    restore()
+    globalThis.fetch = original
+  })
+  const res = await svc.runWithProxy(proxy.id, "acc-1", () =>
+    fetch("https://xiaohuanxiong.com/api/web/llm/v2/chat/completions", {
+      headers: { authorization: "Bearer example" },
+    }),
+  )
+  assert.equal(res.status, 502)
+  assert.deepEqual(called, [proxy.url])
 })

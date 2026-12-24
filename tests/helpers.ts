@@ -10,10 +10,12 @@
  * ## 为什么每个测试用独立的 home 与网关端口
  *
  * 账号池、凭据、网关 API Key 都落在 home 下，共用会让测试互相干扰（且真的
- * 动到用户数据）。网关默认端口 8326 也可能已被占用，故每次随机取一个高位端口。
+ * 动到用户数据）。网关默认端口 8326 也可能已被占用，故由系统选择空闲端口。
  */
 
+import { once } from "node:events"
 import { mkdtempSync } from "node:fs"
+import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -26,6 +28,19 @@ import { join } from "node:path"
  * `adminKey` 注入这条路径可用。
  */
 export const TEST_ADMIN_KEY = "test-admin-key-0123456789"
+
+/** 插件不接受端口 0，先在相同的回环地址申请一个空闲端口，避免并行测试随机撞端口。 */
+async function availableGatewayPort() {
+  const probe = createServer().listen(0, "127.0.0.1")
+  await once(probe, "listening")
+  try {
+    const address = probe.address()
+    if (!address || typeof address === "string") throw new Error("测试网关未分配到 TCP 端口")
+    return address.port
+  } finally {
+    await new Promise<void>((resolve) => probe.close(() => resolve()))
+  }
+}
 
 /**
  * 起一个测试用实例。
@@ -40,8 +55,7 @@ export async function startTestApp(options = {}) {
   //    `DSH_JET_HUB_STATE_DIR`（插件读的那两个），从而与真实 DSH 隔离。
   //    直接设 `DSH_HOME` 是没用的 —— 会被 `pinHome()` 覆盖掉。
   process.env.CODEARTS2API_HOME = home
-  // 端口 1..65535 且必须「十进制原文与数值一致」（插件的校验），故取高位随机值。
-  process.env.DSH_OPENAI_GATEWAY_PORT = String(20_000 + Math.floor(Math.random() * 20_000))
+  process.env.DSH_OPENAI_GATEWAY_PORT = String(await availableGatewayPort())
   if (options.gatewayEnabled === false) process.env.DSH_OPENAI_GATEWAY_ENABLED = "0"
   else delete process.env.DSH_OPENAI_GATEWAY_ENABLED
   // 测试默认开启反代：这样网关相关的断言可以只经一个端口完成，

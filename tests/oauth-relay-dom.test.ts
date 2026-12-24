@@ -1,14 +1,17 @@
 /** @vitest-environment jsdom */
 import assert from "node:assert/strict"
-import { afterEach, beforeEach, test } from "vite-plus/test"
+import { afterEach, beforeEach, test, vi } from "vite-plus/test"
 
 import { installOAuthRelay } from "../web/utils/oauth-relay.ts"
+import { consumeRaccoonLoginAccountId, hostRpcCall, rememberRaccoonLogin } from "../web/api/rpc.ts"
 
 const realOpen = window.open
 const O = () => window.location.origin
 const flush = () => new Promise((r) => setTimeout(r, 0))
 
 function reset() {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
   document.body.innerHTML = ""
   delete (window as any).__c2aOAuthRelayLoaded
   delete (window as any).__c2aRelayOf
@@ -78,4 +81,26 @@ test("幂等安装（重复调用不重复包装 window.open）", () => {
   installOAuthRelay()
   assert.equal((window as any).open, first)
   assert.equal((window as any).__c2aOAuthRelayLoaded, true)
+})
+
+test("Raccoon 登录弹窗关闭后清理未完成占位账号", async () => {
+  vi.useFakeTimers()
+  const opened = { closed: false }
+  const fetchMock = vi.fn(async () => new Response(JSON.stringify({ accountId: "raccoon-pending", deleted: true })))
+  vi.stubGlobal("fetch", fetchMock)
+  ;(window as any).open = (..._args: any[]) => opened
+  rememberRaccoonLogin("raccoon-pending", "http://127.0.0.1:19283/raccoon/login")
+  installOAuthRelay()
+
+  ;(window as any).open("http://127.0.0.1:19283/raccoon/login", "_blank")
+  opened.closed = true
+  await vi.advanceTimersByTimeAsync(250)
+  assert.equal(fetchMock.mock.calls.length, 0)
+  await vi.advanceTimersByTimeAsync(2000)
+  assert.equal(fetchMock.mock.calls.length, 1)
+  assert.match(String(fetchMock.mock.calls[0][0]), /\/admin\/raccoon-proxy\/api\/login\/cancel$/)
+  assert.equal(consumeRaccoonLoginAccountId("http://127.0.0.1:19283/raccoon/login"), undefined)
+  const poll = await hostRpcCall("login.poll", { accountId: "raccoon-pending", provider: "raccoon" })
+  assert.deepEqual(poll, { done: true, cancelled: true })
+  assert.equal(fetchMock.mock.calls.length, 1)
 })

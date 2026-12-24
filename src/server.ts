@@ -31,8 +31,12 @@ import {
 } from "./modules/auto-disable/auto-disable-502.service.ts"
 import { createCreditsCacheService } from "./modules/credits-cache/credits-cache.service.ts"
 import { createRaccoonProxyController } from "./modules/raccoon-proxy/raccoon-proxy.controller.ts"
+import { createRaccoonAutoRegisterController } from "./modules/raccoon-auto-register/raccoon-auto-register.controller.ts"
+import { createRaccoonAutoRegisterService } from "./modules/raccoon-auto-register/raccoon-auto-register.service.ts"
+import { createRaccoonReplenishService } from "./modules/raccoon-auto-register/raccoon-replenish.service.ts"
 import { createRaccoonProxyPoolService } from "./modules/raccoon-proxy/raccoon-proxy.service.ts"
 import { CARRIER_PATH, JET_HUB_ENDPOINT, JET_HUB_PATH, rpcEnvelope } from "./core/upstream.ts"
+import { resolvePort } from "./config/env.ts"
 
 /** node req/res ↔ WHATWG Request/Response 适配。 */
 async function toWebRequest(request, href) {
@@ -67,7 +71,17 @@ export async function createHttpServer(host, options: any = {}) {
   const logger = options.logger
   const callersService = createCallersService({ home: host.home, logger })
   const callerAdmin = createCallersController({ service: callersService })
-  const oauthRelay = createOAuthRelay({ logger })
+  const raccoonAutoRegister =
+    host.raccoonAutoRegister ??
+    (await (async () => {
+      const svc = createRaccoonAutoRegisterService({ home: host.home, logger })
+      await svc.load()
+      return svc
+    })())
+  const oauthRelay = createOAuthRelay({
+    logger,
+    raccoonAutoRegisterScript: () => raccoonAutoRegister.buildLoginPageScript(),
+  })
   const raccoonProxyPool =
     host.raccoonProxyPool ??
     (await (async () => {
@@ -79,7 +93,8 @@ export async function createHttpServer(host, options: any = {}) {
       await svc.load()
       return svc
     })())
-  const raccoonProxyAdmin = createRaccoonProxyController({ service: raccoonProxyPool })
+  /** 账号被自动停用后触发补号检查（在自动补号服务创建后赋值）。 */
+  let onRaccoonAccountDisabled: (() => void) | null = null
   const autoDisable502 =
     host.autoDisable502 ??
     createAutoDisable502Service({
@@ -98,6 +113,7 @@ export async function createHttpServer(host, options: any = {}) {
             ),
           }),
         )
+        onRaccoonAccountDisabled?.()
       },
     })
   const creditsCache = createCreditsCacheService({
@@ -148,9 +164,107 @@ export async function createHttpServer(host, options: any = {}) {
       const message = typeof errObj === "object" && errObj !== null && "message" in errObj ? errObj.message : errObj
       throw new Error(String(message))
     }
+    if (parsed?.result?.ok === true) return parsed.result.value
     if (parsed?.result?.value === undefined) throw new Error(parsed?.result?.message ?? "空响应")
     return parsed.result.value
   }
+
+  const raccoonProxyAdmin = createRaccoonProxyController({
+    service: raccoonProxyPool,
+    cancelLogin: async (accountId) => {
+      const normalizedId = accountId.trim()
+      if (!normalizedId) return { accountId: normalizedId, deleted: false, reason: "账号 id 不能为空" }
+
+      // 只从 Raccoon 列表中寻找目标，避免这个宿主层清理接口被拿来删除其它渠道账号。
+      const listed: any = await rawAdminRpc("account.list", { provider: "raccoon" }, "raccoon-login-cancel")
+      const account = Array.isArray(listed?.accounts)
+        ? listed.accounts.find((entry: any) => entry?.id === normalizedId && entry?.provider === "raccoon")
+        : undefined
+      if (!account) {
+        return { accountId: normalizedId, deleted: false, reason: "账号不存在或不是 Raccoon 账号" }
+      }
+
+      // 删除会连带清除 credentialRef。只有明确确认凭据不存在或为空，才允许删除。
+      // 读取异常按保守策略保留账号，避免把已登录账号误删。
+      const resolveCredential = createCredentialResolver(host.ctx)
+      if (!resolveCredential || typeof account.credentialRef !== "string" || !account.credentialRef.trim()) {
+        return { accountId: normalizedId, deleted: false, reason: "无法确认账号凭据状态，已保留账号" }
+      }
+      let rawCredential: string | undefined
+      try {
+        rawCredential = await resolveCredential(account.credentialRef)
+      } catch {
+        return { accountId: normalizedId, deleted: false, reason: "读取账号凭据失败，已保留账号" }
+      }
+      if (typeof rawCredential === "string" && rawCredential.trim() !== "") {
+        return { accountId: normalizedId, deleted: false, reason: "账号凭据已存在，已保留账号" }
+      }
+
+      // 登录落库与窗口关闭可能同时发生，再读一次缩小竞态窗口。
+      try {
+        const latestCredential = await resolveCredential(account.credentialRef)
+        if (typeof latestCredential === "string" && latestCredential.trim() !== "") {
+          return { accountId: normalizedId, deleted: false, reason: "账号凭据已存在，已保留账号" }
+        }
+      } catch {
+        return { accountId: normalizedId, deleted: false, reason: "读取账号凭据失败，已保留账号" }
+      }
+
+      await rawAdminRpc("account.delete", { accountId: normalizedId }, "raccoon-login-cancel")
+      creditsCache.invalidateProvider("raccoon", normalizedId)
+      return { accountId: normalizedId, deleted: true }
+    },
+    retestAccountOnProxy: async (accountId, proxyId) => {
+      const test = async () => rawAdminRpc("account.test", { accountId, provider: "raccoon" }, "raccoon-proxy-retest")
+      let direct: any
+      try {
+        direct = await raccoonProxyPool.runDirect(test)
+      } catch (error) {
+        direct = { ok: false, message: error instanceof Error ? error.message : String(error) }
+      }
+      if (direct?.ok !== true) {
+        return {
+          accountId,
+          proxyId,
+          direct: {
+            ok: false,
+            ...(typeof direct?.modelId === "string" ? { modelId: direct.modelId } : {}),
+            message: typeof direct?.message === "string" ? direct.message : "账号直连测试未通过",
+          },
+          proxyDisabled: false,
+          status: await raccoonProxyPool.getStatusAsync(),
+        }
+      }
+
+      let proxied: any
+      try {
+        proxied = await raccoonProxyPool.runWithProxy(proxyId, accountId, test)
+      } catch (error) {
+        proxied = { ok: false, message: error instanceof Error ? error.message : String(error) }
+      }
+      let proxyDisabled = false
+      if (proxied?.ok !== true) {
+        await raccoonProxyPool.updateProxy(proxyId, { enabled: false })
+        proxyDisabled = true
+      }
+      return {
+        accountId,
+        proxyId,
+        direct: {
+          ok: true,
+          ...(typeof direct?.modelId === "string" ? { modelId: direct.modelId } : {}),
+          ...(typeof direct?.message === "string" ? { message: direct.message } : {}),
+        },
+        proxied: {
+          ok: proxied?.ok === true,
+          ...(typeof proxied?.modelId === "string" ? { modelId: proxied.modelId } : {}),
+          ...(typeof proxied?.message === "string" ? { message: proxied.message } : {}),
+        },
+        proxyDisabled,
+        status: await raccoonProxyPool.getStatusAsync(),
+      }
+    },
+  })
   const adminRpc = async (method, payload, tag) => {
     if (method === "credits.balances") {
       return creditsCache.query(payload ?? {}, (nextPayload) =>
@@ -161,6 +275,56 @@ export async function createHttpServer(host, options: any = {}) {
     }
     return rawAdminRpc(method, payload, tag)
   }
+
+  const raccoonReplenish = createRaccoonReplenishService({
+    home: host.home,
+    logger,
+    callbacks: {
+      createAccount: async () => {
+        const value: any = await rawAdminRpc("account.create", { provider: "raccoon" }, "raccoon-replenish")
+        if (!value || typeof value.accountId !== "string" || typeof value.loginUrl !== "string") {
+          throw new Error("上游未返回有效的 Raccoon 登录会话")
+        }
+        return { accountId: value.accountId, loginUrl: value.loginUrl }
+      },
+      deleteAccount: async (accountId) => {
+        await rawAdminRpc("account.delete", { accountId }, "raccoon-replenish")
+        creditsCache.invalidateProvider("raccoon", accountId)
+      },
+      countEnabledAccounts: async () => {
+        const listed: any = await rawAdminRpc("account.list", { provider: "raccoon" }, "raccoon-replenish")
+        const accounts = Array.isArray(listed?.accounts) ? listed.accounts : []
+        return accounts.filter((a: any) => a && a.enabled !== false).length
+      },
+      listProxies: async () =>
+        raccoonProxyPool.listEnabledProxyUrls().map((p: any) => ({ id: p.id, url: p.url, enabled: p.enabled })),
+      pickProxy: async () => {
+        const status = await raccoonProxyPool.getStatusAsync()
+        const healthy = status.proxies.filter((p: any) => p.enabled && p.healthy)
+        if (healthy.length > 0) return healthy[0].id
+        const enabled = status.proxies.filter((p: any) => p.enabled)
+        return enabled.length > 0 ? enabled[0].id : null
+      },
+      setForcedProxy: (proxyId) => raccoonProxyPool.setForcedProxy(proxyId),
+      localOrigin: () => `http://127.0.0.1:${resolvePort()}`,
+      adminSessionCookie: async () => {
+        if (!adminKeyEnabled() || typeof adminKey !== "string") return null
+        const { sessionToken, SESSION_COOKIE } = await import("./modules/auth/auth.service.ts")
+        return { name: SESSION_COOKIE, value: sessionToken(adminKey) }
+      },
+      isAutoRegisterReady: () => raccoonAutoRegister.isEnabled(),
+    },
+  })
+  await raccoonReplenish.load()
+  onRaccoonAccountDisabled = () => {
+    void raccoonReplenish
+      .checkAndTrigger()
+      .catch((error) => logger?.warn?.(`[raccoon-replenish] 停用后触发补号检查失败：${String(error)}`))
+  }
+  const raccoonAutoRegisterAdmin = createRaccoonAutoRegisterController({
+    service: raccoonAutoRegister,
+    replenish: raccoonReplenish,
+  })
 
   const dashboardAdmin = createDashboardController({
     dataDir: host.home,
@@ -259,6 +423,7 @@ export async function createHttpServer(host, options: any = {}) {
       "/admin/models/api",
       "/admin/oauth-relay",
       "/admin/raccoon-proxy/api",
+      "/admin/raccoon-auto-register/api",
     ],
     adminGuard,
   )
@@ -272,6 +437,7 @@ export async function createHttpServer(host, options: any = {}) {
   adminApi.use("/models/api", adminGuard, modelsAdmin.router)
   adminApi.use("/oauth-relay", adminGuard, oauthRelay.replayRouter)
   adminApi.use("/raccoon-proxy/api", adminGuard, raccoonProxyAdmin.router)
+  adminApi.use("/raccoon-auto-register/api", adminGuard, raccoonAutoRegisterAdmin.router)
   app.use("/admin", adminApi)
   app.use("/relay", adminGuard, oauthRelay.relayRouter)
 
