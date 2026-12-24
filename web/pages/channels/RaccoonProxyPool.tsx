@@ -57,7 +57,10 @@ function modeBadge(mode: AccountAssignmentMode): { text: string; tone: "ok" | "w
 
 function accountTestText(result: AccountTest, name?: string) {
   const label = [name || result.nickname || result.accountId, result.direct.modelId].filter(Boolean).join(" · ")
-  if (!result.direct.ok) return `${label} 直连测试未通过，未停用代理（${result.direct.message || "账号不可用"}）`
+  if (!result.direct.ok) {
+    const action = result.proxyDisabled ? "代理已自动停用，25 小时后重新检测" : "未停用代理"
+    return `${label} 直连测试未通过，${action}（${result.direct.message || "账号不可用"}）`
+  }
   if (result.proxied?.ok) return `${label} 直连和指定代理测试均通过`
   const reason = result.proxied?.message || "代理下账号不可用"
   const action = result.proxyDisabled ? "代理已自动停用" : "未停用代理"
@@ -746,7 +749,9 @@ export function RaccoonProxyPool() {
                               {recovery && (
                                 <div className={styles.recoveryInfo}>
                                   <span>{recovery.reason}</span>
-                                  <span>连续通过 {recovery.successes}/2</span>
+                                  <span>
+                                    连续通过 {recovery.successes}/{recovery.requiredSuccesses ?? 2}
+                                  </span>
                                   <span>
                                     {recovery.nextCheckAt == null
                                       ? "自动恢复已暂停"

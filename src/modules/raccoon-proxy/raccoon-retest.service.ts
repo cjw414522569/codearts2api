@@ -4,6 +4,7 @@ import type { ProbeTrace, ProxyRecovery, RaccoonProxyPoolService } from "./racco
 interface Probe {
   ok: boolean
   modelId?: string
+  status?: number
   message?: string
 }
 
@@ -22,6 +23,12 @@ type Proxy = ReturnType<RaccoonProxyPoolService["listEnabledProxyUrls"]>[number]
 
 function failed(error: unknown): Probe {
   return { ok: false, message: error instanceof Error ? error.message : String(error) }
+}
+
+const DIRECT_403_RECOVERY_INTERVAL_MS = 25 * 60 * 60 * 1000
+
+function isHttp403Probe(probe: Probe): boolean {
+  return probe.status === 403 || /\bHTTP\s*403\b/i.test(probe.message ?? "")
 }
 
 /** 同一账号、凭据、模型做对照。探测不参与正常请求的 502 停用计数。 */
@@ -43,7 +50,12 @@ export function createRaccoonRetestService(
         : await pool.runDirect(test, trace)
       if (!result?.modelId || (modelId && modelId !== result.modelId)) return failed("无法确认测试模型一致")
       if (result.ok && !(trace.status >= 200 && trace.status < 300)) return failed("未确认模型请求成功")
-      return { ok: result.ok === true, modelId: result.modelId, message: result.message }
+      return {
+        ok: result.ok === true,
+        modelId: result.modelId,
+        ...(trace.status !== undefined ? { status: trace.status } : {}),
+        message: result.message,
+      }
     } catch (error) {
       return failed(error)
     }
@@ -69,7 +81,6 @@ export function createRaccoonRetestService(
     const { direct, snapshot } = await getBaseline(accountId)
     const proxyId = proxy.id
     const result: AccountTest = { accountId, nickname: snapshot?.entry.nickname, proxyId, direct, proxyDisabled: false }
-    if (!direct.ok || !snapshot) return result
     const unchanged = async () => {
       const live = await accounts.snapshot(accountId).catch(() => undefined)
       const current = proxyById(proxyId)
@@ -80,6 +91,17 @@ export function createRaccoonRetestService(
         current?.url === proxy.url &&
         current.enabled === proxy.enabled
       )
+    }
+    if (!direct.ok || !snapshot) {
+      if (snapshot && proxy.enabled && isHttp403Probe(direct) && (await unchanged())) {
+        result.proxyDisabled = await pool.disableForFailure(
+          proxyId,
+          "账号直连返回 HTTP 403，已停用代理，25 小时后自动恢复检测",
+          DIRECT_403_RECOVERY_INTERVAL_MS,
+          1,
+        )
+      }
+      return result
     }
     const changed = () => ({ ...result, proxied: failed("账号、凭据或代理配置已变化，请重新测试") })
     if (!(await unchanged())) return changed()

@@ -16,6 +16,8 @@ export interface RaccoonProxyView {
     lastCheckAt: number
     nextCheckAt: number | null
     successes: number
+    intervalMs?: number
+    requiredSuccesses?: number
     lastFailure?: string
   }
   id: string
@@ -226,8 +228,8 @@ export interface AccountTest {
   confirmation?: { ok: boolean; modelId?: string; message?: string }
   accountId: string
   proxyId: string
-  direct: { ok: boolean; modelId?: string; message?: string }
-  proxied?: { ok: boolean; modelId?: string; message?: string }
+  direct: { ok: boolean; modelId?: string; status?: number; message?: string }
+  proxied?: { ok: boolean; modelId?: string; status?: number; message?: string }
   proxyDisabled: boolean
 }
 

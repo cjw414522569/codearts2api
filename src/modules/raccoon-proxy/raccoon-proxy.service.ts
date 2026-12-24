@@ -38,6 +38,10 @@ export interface ProxyRecovery {
   readonly reason: string
   readonly lastCheckAt: number
   readonly successes: number
+  /** 单条代理的恢复间隔，未设置时沿用代理池全局设置。 */
+  readonly intervalMs?: number
+  /** 单条代理恢复所需的连续通过次数，未设置时为两次。 */
+  readonly requiredSuccesses?: number
   readonly lastFailure?: string
 }
 
@@ -147,6 +151,7 @@ interface RaccoonAccountRecord {
 
 const FILE_NAME = "raccoon-proxy-pool.json"
 const DEFAULT_RECOVERY_INTERVAL_MS = 10 * 60_000
+const MAX_ENTRY_RECOVERY_INTERVAL_MS = 7 * 24 * 60 * 60_000
 const REQUIRED_RECOVERY_SUCCESSES = 2
 const DEFAULT_COOLDOWN_MS = 60_000
 const MIN_COOLDOWN_MS = 5_000
@@ -285,6 +290,12 @@ function recoveryInterval(value: unknown): number {
   return Math.max(1, Math.min(1440, Math.round(value / 60_000))) * 60_000
 }
 
+function entryRecoveryInterval(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined
+  if (value < 1_000 || value > MAX_ENTRY_RECOVERY_INTERVAL_MS) return undefined
+  return Math.round(value)
+}
+
 function isAbortError(error: unknown, signal?: AbortSignal | null): boolean {
   if (signal?.aborted) return true
   if (error instanceof Error && error.name === "AbortError") return true
@@ -386,7 +397,7 @@ export interface RaccoonProxyPoolService {
   reconcileAccounts(accounts: RaccoonAccountRecord[]): Promise<void>
   runDirect<T>(fn: () => Promise<T>, trace?: ProbeTrace): Promise<T>
   runWithProxy<T>(proxyId: string, accountId: string | undefined, fn: () => Promise<T>, trace?: ProbeTrace): Promise<T>
-  disableForFailure(id: string, reason: string): Promise<boolean>
+  disableForFailure(id: string, reason: string, intervalMs?: number, requiredSuccesses?: number): Promise<boolean>
   recoveryTarget(id: string): ProxyRecovery | undefined
   dueRecoveryIds(): string[]
   finishRecovery(id: string, target: ProxyRecovery, failure?: string): Promise<boolean>
@@ -554,7 +565,17 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
           resinSlot: slot,
           enabled: prev?.enabled ?? true,
           createdAt: prev?.createdAt ?? new Date(now()).toISOString(),
-          ...(prev?.recovery ? { recovery: { reason: prev.recovery.reason, lastCheckAt: now(), successes: 0 } } : {}),
+          ...(prev?.recovery
+            ? {
+                recovery: {
+                  reason: prev.recovery.reason,
+                  lastCheckAt: now(),
+                  successes: 0,
+                  ...(prev.recovery.intervalMs ? { intervalMs: prev.recovery.intervalMs } : {}),
+                  ...(prev.recovery.requiredSuccesses ? { requiredSuccesses: prev.recovery.requiredSuccesses } : {}),
+                },
+              }
+            : {}),
         }
       }
       if (slot <= count) active.push(entry)
@@ -565,7 +586,17 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
           entry = {
             ...entry,
             ...(entry.recovery
-              ? { recovery: { reason: entry.recovery.reason, lastCheckAt: now(), successes: 0 } }
+              ? {
+                  recovery: {
+                    reason: entry.recovery.reason,
+                    lastCheckAt: now(),
+                    successes: 0,
+                    ...(entry.recovery.intervalMs ? { intervalMs: entry.recovery.intervalMs } : {}),
+                    ...(entry.recovery.requiredSuccesses
+                      ? { requiredSuccesses: entry.recovery.requiredSuccesses }
+                      : {}),
+                  },
+                }
               : {}),
           }
         }
@@ -1003,6 +1034,9 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
         }
         // 旧配置没有停用来源，永远按手动停用处理。
         const state = item.enabled === false ? item.recovery : undefined
+        const recoveryIntervalMs = entryRecoveryInterval(state?.intervalMs)
+        const requiredSuccesses =
+          state?.requiredSuccesses === 1 || state?.requiredSuccesses === 2 ? state.requiredSuccesses : undefined
         const recovery: ProxyRecovery | undefined =
           typeof state?.reason === "string" &&
           state.reason &&
@@ -1012,6 +1046,8 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
                 reason: state.reason,
                 lastCheckAt: Math.min(now(), state.lastCheckAt),
                 successes: state.successes === 1 ? 1 : 0,
+                ...(recoveryIntervalMs ? { intervalMs: recoveryIntervalMs } : {}),
+                ...(requiredSuccesses ? { requiredSuccesses } : {}),
                 ...(typeof state.lastFailure === "string" ? { lastFailure: state.lastFailure } : {}),
               }
             : undefined
@@ -1211,13 +1247,26 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     return getStatusAsync()
   }
 
-  async function disableForFailure(id: string, reason: string): Promise<boolean> {
+  async function disableForFailure(
+    id: string,
+    reason: string,
+    intervalMs?: number,
+    requiredSuccesses?: number,
+  ): Promise<boolean> {
     const index = config.proxies.findIndex((p) => p.id === id && p.enabled)
     if (index < 0) return false
+    const recoveryIntervalMs = entryRecoveryInterval(intervalMs)
+    const recoveryRequiredSuccesses = requiredSuccesses === 1 || requiredSuccesses === 2 ? requiredSuccesses : undefined
     config.proxies[index] = {
       ...config.proxies[index],
       enabled: false,
-      recovery: { reason, lastCheckAt: now(), successes: 0 },
+      recovery: {
+        reason,
+        lastCheckAt: now(),
+        successes: 0,
+        ...(recoveryIntervalMs ? { intervalMs: recoveryIntervalMs } : {}),
+        ...(recoveryRequiredSuccesses ? { requiredSuccesses: recoveryRequiredSuccesses } : {}),
+      },
     }
     await save()
     return true
@@ -1225,7 +1274,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
 
   function nextRecoveryAt(entry: RaccoonProxyEntry): number | null {
     if (!config.enabled || !config.autoRecoveryEnabled || entry.enabled || !entry.recovery) return null
-    return entry.recovery.lastCheckAt + config.recoveryIntervalMs
+    return entry.recovery.lastCheckAt + (entry.recovery.intervalMs ?? config.recoveryIntervalMs)
   }
 
   function recoveryTarget(id: string) {
@@ -1249,7 +1298,7 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
     if (!target || recoveryTarget(id) !== target) return false
     const entry = config.proxies.find((p) => p.id === id)!
     const successes = failure ? 0 : target.successes + 1
-    if (successes >= REQUIRED_RECOVERY_SUCCESSES) {
+    if (successes >= (target.requiredSuccesses ?? REQUIRED_RECOVERY_SUCCESSES)) {
       entry.enabled = true
       delete entry.recovery
       const health = healthOf(id)
@@ -1261,11 +1310,13 @@ export function createRaccoonProxyPoolService(options: RaccoonProxyPoolOptions):
         reason: target.reason,
         lastCheckAt: now(),
         successes,
+        ...(target.intervalMs ? { intervalMs: target.intervalMs } : {}),
+        ...(target.requiredSuccesses ? { requiredSuccesses: target.requiredSuccesses } : {}),
         ...(failure ? { lastFailure: failure } : {}),
       }
     }
     await save()
-    return successes >= REQUIRED_RECOVERY_SUCCESSES
+    return successes >= (target.requiredSuccesses ?? REQUIRED_RECOVERY_SUCCESSES)
   }
 
   async function deleteProxy(id: string): Promise<RaccoonProxyPoolStatus> {

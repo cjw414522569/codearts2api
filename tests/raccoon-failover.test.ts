@@ -489,6 +489,33 @@ test("账号重测期间直连也发生 502，保留代理和账号", async (t) 
   assert.deepEqual(await enabled(), [true, true])
 })
 
+test("账号直连返回 403 时停用指定代理，并延后 25 小时恢复检测", async (t) => {
+  const { pool, addProxy, testProxy, enabled } = await setup(
+    t,
+    [good],
+    () => new Response("forbidden", { status: 403 }),
+    1,
+    async (_input, init) => (init?.method === "HEAD" ? new Response(null) : success()),
+  )
+  await pool.updateSettings({ enabled: true, fallbackDirect: false })
+  const id = await addProxy(9121)
+  const result = await testProxy(id + "/test")
+  assert.ok(result.result?.accountTest, JSON.stringify(result))
+  assert.equal(result.result.accountTest.direct.ok, false)
+  assert.equal(result.result.accountTest.proxyDisabled, true)
+  assert.equal(result.result.accountTest.proxied, undefined)
+  assert.equal(result.status.proxies[0].enabled, false)
+  assert.equal(
+    result.status.proxies[0].recovery.nextCheckAt - result.status.proxies[0].recovery.lastCheckAt,
+    25 * 60 * 60 * 1000,
+  )
+  const recoveryTarget = pool.recoveryTarget(id)
+  assert.ok(recoveryTarget, JSON.stringify(pool.getStatus()))
+  assert.equal(await pool.finishRecovery(id, recoveryTarget), true, JSON.stringify(recoveryTarget))
+  assert.equal(pool.getStatus().proxies[0].enabled, true)
+  assert.deepEqual(await enabled(), [true])
+})
+
 test("账号测试的一次 502 只累计一次，RPC 未提供 provider 时仍按商汤账号处理", async (t) => {
   const { app, enabled, calls } = await setup(
     t,
